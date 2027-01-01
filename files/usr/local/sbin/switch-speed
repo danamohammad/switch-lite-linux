@@ -1,0 +1,60 @@
+#!/bin/bash
+# Speed modes for the home screen. ultra = longest battery, normal = the system's handheld profile, fast = the docked profile,
+# oc-cpu / oc-gpu / oc-all = overclock (needs the "L4T Ubuntu Overclock" start entry for clocks above the normal top).
+S=/var/lib/switch-speed; K=/var/lib/switch-speed.kept; N=/run/switch-speed.note
+C=/sys/devices/system/cpu; G=/sys/devices/57000000.gpu/devfreq/57000000.gpu; L=/sys/class/backlight/backlight/brightness; M=/sys/kernel/debug/tegra_bwmgr/debug_client_cap
+CPU_TOP=2295000; GPU_TOP=1075200000          # kHz, Hz: top clocks allowed while overclocking
+now() { cat $S 2>/dev/null || echo normal; }
+pick() { local best=0 f; for f in $(cat "$1"); do [ "$f" -le "$2" ] && [ "$f" -gt "$best" ] && best=$f; done; echo $best; }
+leave_ultra() {
+  for c in 1 2 3; do echo 1 > $C/cpu$c/online; done; cat /sys/kernel/debug/tegra_bwmgr/emc_max_rate > $M
+  if [ -f $K ]; then read -r light low bt < $K; [ "$(cat $L)" = "$low" ] && echo "$light" > $L; [ "$bt" = on ] && rfkill unblock bluetooth; rm -f $K; fi; }
+V=/sys/kernel/debug/tegra_dvfs/vdd_gpu_offs; T=/var/lib/switch-speed.tune   # "processor kHz, graphics Hz, memory MHz, cores, graphics mV"
+tune() { read -r c g m n v < $T || return 1
+  echo "$(pick $C/cpu0/cpufreq/scaling_available_frequencies $c)" > $C/cpu0/cpufreq/scaling_max_freq; pick $G/available_frequencies $g > $G/max_freq
+  echo ${m}000000 > $M; for k in 1 2 3; do echo $((k < n)) > $C/cpu$k/online; done; echo "$v" > $V; }
+profile() { /usr/sbin/nvpmodel -m "$1" >/dev/null 2>&1; }
+set_mode() {
+  echo 0 > $V; [ "$1" = ultra ] || leave_ultra 2>/dev/null
+  case "$1" in
+    ultra) profile 1 || return 1
+      if [ ! -f $K ]; then light=$(cat $L); low=$((light < 45 ? light : 45)); bt=off; rfkill list bluetooth 2>/dev/null | grep -q "Soft blocked: no" && bt=on; echo "$light $low $bt" > $K; echo $low > $L; fi
+      rfkill block bluetooth 2>/dev/null; echo 0 > $C/cpu3/online; echo 0 > $C/cpu2/online
+      echo 816000 > $C/cpu0/cpufreq/scaling_max_freq; echo 230400000 > $G/max_freq; echo 800000000 > $M ;;
+    normal) profile 1 ;;
+    fast) profile 0 ;;
+    custom) profile 4 && tune ;;
+    oc-cpu) profile 2 ;; oc-gpu) profile 3 ;; oc-all) profile 4 ;;
+  esac || return 1
+  case "$1" in oc-*) echo "$(pick $C/cpu0/cpufreq/scaling_available_frequencies $CPU_TOP)" > $C/cpu0/cpufreq/scaling_max_freq
+      [ "$1" = oc-gpu ] && echo 1963500 > $C/cpu0/cpufreq/scaling_max_freq
+      [ "$1" = oc-cpu ] || pick $G/available_frequencies $GPU_TOP > $G/max_freq
+      echo "$1" > $S; systemctl --no-block restart switch-oc-guard.service ;;
+    custom) echo custom > $S; systemctl --no-block restart switch-oc-guard.service ;;
+    *) echo "$1" > $S; [ "$2" = guard ] || systemctl --no-block stop switch-oc-guard.service 2>/dev/null ;;
+  esac; return 0; }
+case "$1" in
+  get) now ;;
+  info) echo "$(now) $(tr ' ' '\n' < $C/cpu0/cpufreq/scaling_available_frequencies | sort -n | tail -1) $(tr ' ' '\n' < $G/available_frequencies | sort -n | tail -1) $(cat $C/cpu0/cpufreq/scaling_max_freq) $(cat $G/max_freq)" ;;
+  ultra|normal|fast|oc-cpu|oc-gpu|oc-all) set_mode "$1" ;;
+  custom) shift; case "$1$2$3$4${5#-}" in *[!0-9]*|"") exit 64 ;; esac; [ $# = 5 ] || exit 64
+    { [ "$1" -ge 612000 ] && [ "$1" -le $CPU_TOP ] && [ "$2" -ge 76800000 ] && [ "$2" -le $GPU_TOP ] && [ "$4" -ge 1 ] && [ "$4" -le 4 ] && [ "$5" -ge -40 ] && [ "$5" -le 0 ]; } || exit 64
+    case "$3" in 1331|1600|2133) ;; *) exit 64 ;; esac
+    echo "$*" > $T; set_mode custom ;;
+  tuned) cat $T 2>/dev/null || echo "1581000 537600000 2133 4 0" ;;
+  steps) tr ' ' '\n' < $C/cpu0/cpufreq/scaling_available_frequencies | awk -v t=$CPU_TOP '$1>=612000 && $1<=t' | sort -n | tr '\n' ' '; echo; tr ' ' '\n' < $G/available_frequencies | awk -v t=$GPU_TOP '$1>=76800000 && $1<=t' | sort -n | tr '\n' ' '; echo ;;
+  boot) m=$(now); [ "$m" = custom ] && [ -f $T ] && sed -i 's/ -[0-9]*$/ 0/' $T   # a lowered voltage never survives a restart
+    case "$m" in oc-*) m=normal ;; esac; [ "$m" = ultra ] && [ -f $K ] && { read -r light _ bt < $K; echo "$light" > $L; [ "$bt" = on ] && rfkill unblock bluetooth; rm -f $K; }; set_mode "$m" ;;
+  note) cat $N 2>/dev/null; rm -f $N ;;
+  guard) hot=0; big=0; while sleep 4; do
+      t=0; for z in /sys/class/thermal/thermal_zone*; do case "$(cat $z/type)" in CPU-therm|GPU-therm) v=$(cat $z/temp); [ "$v" -gt "$t" ] && t=$v ;; esac; done
+      b=/sys/class/power_supply/battery; bt=$(cat $b/temp); lv=$(cat $b/capacity); st=$(cat $b/status); why=
+      if [ "$t" -ge "${HOT:-83000}" ]; then hot=$((hot+1)); [ $hot -ge 2 ] && why="Overclock off: the chip reached $((t/1000)) degrees"; else hot=0; fi
+      w=$(( -$(cat $b/current_now) / 1000 * ($(cat $b/voltage_now) / 1000) / 1000 ))     # mW taken from the battery
+      if [ "$w" -ge 7500 ]; then big=$((big+1)); [ $big -ge 5 ] && why="Overclock off: too much for the battery ($((w/1000)) W). Plug in the charger"; else big=0; fi
+      [ "$bt" -ge 450 ] && why="Overclock off: the battery reached $((bt/10)) degrees"
+      [ "$lv" -le 15 ] && [ "$st" != Charging ] && why="Overclock off: the battery is at $lv%"
+      [ -n "$why" ] && { set_mode normal guard; echo "$why" > $N; echo "$why"; exit 0; }
+    done ;;
+  *) echo "use: switch-speed get|info|note|tuned|steps|ultra|normal|fast|oc-cpu|oc-gpu|oc-all|custom ..." >&2; exit 64 ;;
+esac

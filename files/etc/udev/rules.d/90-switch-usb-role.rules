@@ -1,0 +1,1 @@
+ACTION=="change", SUBSYSTEM=="extcon", KERNELS=="0-0018", RUN+="/usr/bin/systemctl --no-block start switch-usb-role.service"

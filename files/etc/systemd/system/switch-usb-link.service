@@ -1,0 +1,10 @@
+[Unit]
+Description=Network over the USB-C cable
+After=local-fs.target NetworkManager.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/switch-usb-link start
+ExecStop=/usr/local/sbin/switch-usb-link stop
+[Install]
+WantedBy=multi-user.target

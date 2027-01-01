@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Light (games)
+Comment=Home screen only, most memory free for games
+Exec=/usr/local/bin/switch-session
+DesktopNames=KDE

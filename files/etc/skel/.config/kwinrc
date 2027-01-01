@@ -1,0 +1,13 @@
+[Compositing]
+WindowsBlockCompositing=true
+AnimationSpeed=2
+
+[Input]
+TabletMode=on
+
+[ModifierOnlyShortcuts]
+Meta=local.SwitchHome,/Home,local.SwitchHome,show
+
+[Plugins]
+blurEnabled=false
+contrastEnabled=false

@@ -1,0 +1,40 @@
+#!/usr/bin/python3
+"""Shows or hides the on-screen keyboard. A full-screen window would cover it, so that window makes room and gets its size back after."""
+import ctypes, os, re, subprocess, sys, time
+KEEP, H = "/tmp/switch-osk-%d" % os.getuid(), 230
+x = ctypes.CDLL("libX11.so.6"); P, U, L = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long
+x.XOpenDisplay.restype = P; x.XInternAtom.restype = U; x.XInternAtom.argtypes = [P, ctypes.c_char_p, ctypes.c_int]
+x.XDefaultRootWindow.argtypes = [P]; x.XDefaultRootWindow.restype = U; x.XSendEvent.argtypes = [P, U, ctypes.c_int, L, P]; x.XSync.argtypes = [P, ctypes.c_int]
+class Ev(ctypes.Structure): _fields_ = [("type", ctypes.c_int), ("serial", U), ("send", ctypes.c_int), ("d", P), ("w", U), ("mt", U), ("fmt", ctypes.c_int), ("l", L * 5), ("pad", L * 16)]
+d = x.XOpenDisplay(None); root = x.XDefaultRootWindow(d); atom = lambda n: x.XInternAtom(d, n.encode(), 0)
+def msg(w, kind, *l):
+    e = Ev(type=33, send=1, d=d, w=w, mt=atom(kind), fmt=32); e.l[:len(l)] = l
+    x.XSendEvent(d, root, 0, (1 << 19) | (1 << 20), ctypes.byref(e)); x.XSync(d, 0)
+def out(*c): return subprocess.run(c, capture_output=True, text=True).stdout
+def place(w, top, high): msg(w, "_NET_MOVERESIZE_WINDOW", 1 | (15 << 8), 0, top, 1280, high)
+def full(w, on): msg(w, "_NET_WM_STATE", int(on), atom("_NET_WM_STATE_FULLSCREEN"))
+def call(*a): return out("dbus-send", "--print-reply", "--reply-timeout=1500", "--dest=org.onboard.Onboard", "/org/onboard/Onboard/Keyboard", *a)
+def visible(): return "true" in call("org.freedesktop.DBus.Properties.Get", "string:org.onboard.Onboard.Keyboard", "string:Visible")
+def board():
+    m = re.search(r'(0x\w+) "Onboard": \("onboard" "Onboard"\)', out("xwininfo", "-root", "-tree")); return int(m.group(1), 16) if m else None
+def front():
+    """The window in front that isn't the keyboard or the home screen (that one has its own keyboard)."""
+    for w in reversed(re.findall(r"0x\w+", out("xprop", "-root", "_NET_CLIENT_LIST_STACKING"))):
+        c = out("xprop", "-id", w, "WM_CLASS", "_NET_WM_STATE")
+        if "onboard" in c.lower(): continue
+        return None if "switch-home" in c else (int(w, 16), "FULLSCREEN" in c)
+def show():
+    if board() is None:
+        subprocess.Popen(["/usr/local/bin/switch-setup-keyboard"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(40):
+            time.sleep(.2)
+            if board(): break
+    f = front()
+    if f and f[1]: full(f[0], False); place(f[0], 0, 720 - H - 24); open(KEEP, "w").write(str(f[0]))
+    call("org.onboard.Onboard.Keyboard.Show"); time.sleep(.3); b = board()
+    if b: msg(b, "_NET_WM_STATE", 1, atom("_NET_WM_STATE_ABOVE")); place(b, 720 - H, H)
+def hide():
+    call("org.onboard.Onboard.Keyboard.Hide")
+    if os.path.exists(KEEP): full(int(open(KEEP).read() or 0), True); os.unlink(KEEP)
+want = sys.argv[1] if sys.argv[1:] else ("hide" if board() and visible() else "show")
+show() if want == "show" else hide()

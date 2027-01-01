@@ -1,0 +1,67 @@
+#!/usr/bin/python3
+"""USB-C port: with a computer, take charge and carry data; keyboards and hubs still get power from the Switch.
+
+Runs once per plug-in (udev starts it) and ends by itself. Needed because the port's driver always says "host" and
+sometimes ends up feeding the computer. Port chip: Rohm BM92T at 0-0018 (names as in its Linux driver).
+  charging + the chip is the device   -> tell Linux so (computer)
+  charging + the chip is the host     -> leave it (dock or hub with its own charger)
+  giving power to something with no power talk (keyboard, mouse, stick) -> leave it
+  giving power to something that talks power -> ask once to connect again as the one that takes power;
+      if it has none to give (hub without a charger), power it again and leave it until it is unplugged
+"""
+import ctypes, fcntl, glob, os, sys, time
+TRIED = "/run/switch-usb-role.tried"
+CMD, CONFIG1, SYS_RESET, SRC_OFF = 0x05, 0x06, 0x0D0D, 0xC000
+class Msg(ctypes.Structure): _fields_ = [("addr", ctypes.c_uint16), ("flags", ctypes.c_uint16), ("len", ctypes.c_uint16), ("buf", ctypes.c_void_p)]
+class Req(ctypes.Structure): _fields_ = [("msgs", ctypes.POINTER(Msg)), ("n", ctypes.c_uint32)]
+bus = os.open("/dev/i2c-0", os.O_RDWR)
+say = lambda *a: print(*a, flush=True)
+def xfer(*parts):
+    m = (Msg * len(parts))(*[Msg(0x18, rd, len(b), ctypes.addressof(b)) for rd, b in parts]); fcntl.ioctl(bus, 0x0707, Req(m, len(parts)))
+def read(reg, n=2):
+    r = ctypes.create_string_buffer(n); xfer((0, ctypes.create_string_buffer(bytes([reg]), 1)), (1, r)); return int.from_bytes(r.raw, "little")
+def write(reg, val): xfer((0, ctypes.create_string_buffer(bytes([reg, val & 255, val >> 8]), 3)))
+port = next(p for p in glob.glob("/sys/class/extcon/*") if open(p + "/name").read().strip() == "0-0018")
+def extcon(): return {k: v == "1" for k, v in (l.split("=") for l in open(port + "/state").read().split())}
+def status():
+    s = read(0x03); return {"in": bool(s & 0x80), "gives": bool(s & 0x1000), "role": (s >> 8) & 3, "raw": s, "talks": bool(read(0x2B, 5) >> 8)}
+def source(on):
+    c = read(CONFIG1); n = (c & ~SRC_OFF) | (0 if on else SRC_OFF)
+    if n != c: write(CONFIG1, n)
+def device():
+    e = extcon()
+    if e["USB"] and not e["USB_HOST"]: return
+    pd = 4 if e["USB-PD"] else 0
+    for v in (pd, pd | 2):
+        with open(port + "/state", "w") as f: f.write(hex(v))
+        time.sleep(.5)
+    say("computer: taking charge, device mode on")
+def take_power():
+    say("giving power to something that talks power: connecting again to take it"); source(False); write(CMD, SYS_RESET)
+    ok = False
+    for _ in range(30):
+        time.sleep(.2); s = status()
+        if s["in"] and not s["gives"] and s["raw"] & 0x4000: ok = True; break
+    source(True); say("it gives power now" if ok else "it has no power to give: powering it again"); return ok
+def main():
+    quiet = 0
+    for _ in range(25):
+        time.sleep(1); s = status()
+        if not s["in"]:
+            quiet += 1
+            if quiet >= 4:
+                if os.path.exists(TRIED): os.unlink(TRIED)
+                return
+            continue
+        if s["gives"]:
+            if s["talks"] and not os.path.exists(TRIED): open(TRIED, "w").close(); take_power(); quiet = 0; continue
+        elif s["role"] == 1 and s["raw"] & 0x4000:
+            # after a power deal the driver says "charging" about 2 s later; wait for it so nothing is overwritten
+            if extcon()["USB-PD"] or quiet >= 3: device()
+        quiet += 1
+        if quiet >= 5: return
+if __name__ == "__main__":
+    if sys.argv[1:] == ["show"]: say({k: hex(v) if k == "raw" else v for k, v in status().items()}, extcon(), "config1", hex(read(CONFIG1)))
+    else:
+        try: main()
+        finally: source(True)

@@ -1,0 +1,13 @@
+#!/bin/bash
+# First-time Steam setup. Uses Switchdeck by SildurFX (GPLv3), the newest copy from its page.
+clear
+echo "STEAM SETUP"; echo
+echo "Needs Wi-Fi, about 3 GB of space, and the charger."
+echo "Type your Linux password if asked. Steam's own window asks you to sign in."; echo
+f=$(mktemp)
+if wget -qO "$f" https://raw.githubusercontent.com/SildurFX/Switchdeck/main/install-steam.sh; then
+  bash "$f"
+else
+  echo "No internet yet. Connect to Wi-Fi from the home screen, then try again."
+fi
+rm -f "$f"; echo; echo "Press A to close."; read -r _

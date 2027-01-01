@@ -1,0 +1,3 @@
+#!/bin/sh
+# the fan counter is off after every start and sleep
+[ "$1" = pre ] || echo 1 > /sys/devices/pwm-fan/tach_enable

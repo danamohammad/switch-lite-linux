@@ -1,0 +1,6 @@
+#!/bin/bash
+# The light browser for the Web tile. Falls back to Chromium if Falkon is missing.
+command -v falkon >/dev/null || exec chromium-browser "$@"
+# Fewer browser processes: less memory, more left for games.
+export QTWEBENGINE_CHROMIUM_FLAGS="--process-per-site --renderer-process-limit=2 --disk-cache-size=52428800"
+exec falkon "$@"

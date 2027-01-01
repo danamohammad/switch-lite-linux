@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=YouTube
+Comment=Videos
+Exec=/usr/local/bin/switch-tube
+Icon=video-player
+Categories=AudioVideo;

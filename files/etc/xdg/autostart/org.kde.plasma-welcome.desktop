@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Welcome Center
+Exec=/bin/true
+Hidden=true
+NoDisplay=true

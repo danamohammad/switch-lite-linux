@@ -1,0 +1,12 @@
+#!/bin/bash
+# The full KDE desktop: switch-desktop off | on. Nothing is uninstalled; "on" brings the tile back.
+S=/usr/share/xsessions/plasma.desktop; K=/usr/share/dbus-1/services/org.kde.kded5.service; KEEP=/usr/local/share/switch-desktop
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+mkdir -p $KEEP
+case "$1" in
+off) rm -f /etc/switch-light/desktop-on "$(getent passwd 1000 | cut -d: -f6)/.config/switch-full-desktop"
+     for f in $S $K; do dpkg-divert --quiet --local --rename --divert $KEEP/$(basename $f) --add $f; done;;
+on)  for f in $S $K; do dpkg-divert --quiet --local --rename --remove $f; done; touch /etc/switch-light/desktop-on;;
+*)   [ -e /etc/switch-light/desktop-on ] && echo on || echo off; exit;;
+esac
+echo "full desktop: $1 (the home screen shows it after a restart of the home screen)"

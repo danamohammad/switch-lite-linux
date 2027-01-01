@@ -1,0 +1,7 @@
+[Unit]
+Description=Louder sound for the Moonlight stream
+After=pipewire-pulse.service wireplumber.service
+[Service]
+ExecStart=/usr/bin/pipewire -c /etc/switch-light/stream-sound.conf
+Restart=on-failure
+RestartSec=2

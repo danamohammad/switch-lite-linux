@@ -1,0 +1,16 @@
+#!/bin/bash
+# Light session: a small window manager plus the home screen.
+# The full KDE desktop starts only when asked for, and only for that one time.
+flag="$HOME/.config/switch-full-desktop"
+if [ -e "$flag" ]; then
+  rm -f "$flag"
+  exec startplasma-x11
+fi
+export XDG_CURRENT_DESKTOP=KDE QT_QPA_PLATFORMTHEME=kde QT_AUTO_SCREEN_SCALE_FACTOR=0 GTK_THEME=Adwaita:dark
+printf 'Xft.dpi: 144\nXft.antialias: 1\nXft.hinting: 1\nXft.hintstyle: hintslight\n' | xrdb -merge
+xsetroot -solid '#14171c'
+xset s off
+openbox --config-file /etc/switch-light/openbox.xml &
+wm=$!
+( while kill -0 $wm 2>/dev/null; do /usr/local/bin/switch-home; sleep 1; done ) &
+wait $wm

@@ -1,0 +1,2342 @@
+#!/usr/bin/python3
+"""Switch Home: a big-tile home screen for Linux on the Switch Lite.
+
+Works with touch and with the console's buttons, which the system already
+turns into keys: D-pad = arrows, A = Return, B = Backspace, Home = Super.
+Pressing Home (Super) shows this screen again from anywhere.
+"""
+import configparser, ctypes, glob, math, os, re, shlex, shutil, signal, struct, subprocess, sys, time
+from PyQt5.QtCore import (Qt, QTimer, QRect, QRectF, QPoint, QPointF, QObject, QProcess, QSocketNotifier, QVariantAnimation, QEasingCurve, QEvent,
+                          pyqtSignal, pyqtSlot, Q_CLASSINFO)
+from PyQt5.QtGui import QBrush, QIcon, QFont, QColor, QPainter, QPixmap, QPen
+from PyQt5.QtWidgets import (QApplication, QWidget, QGridLayout, QVBoxLayout,
+                             QHBoxLayout, QLabel, QToolButton, QPushButton, QStackedWidget, QFrame,
+                             QListWidget, QListWidgetItem, QScroller, QAbstractItemView, QAbstractSlider)
+from PyQt5.QtDBus import QDBusConnection, QDBusInterface
+
+HOME = os.path.expanduser("~")
+STEAM = os.path.join(HOME, ".local/bin/steam")
+PAD = "Nintendo Switch Lite Gamepad"
+COLS = 4
+PICTURES = "/usr/share/backgrounds/switch"
+SYS = os.environ.get("SWITCH_HOME_SYS", "/sys")      # another folder only in tests
+CHOICE = os.path.join(HOME, ".config/switch-background")
+
+CSS = """
+QStackedWidget, QWidget#page { background: transparent; }
+QFrame#bar { background: rgba(20, 21, 32, 195); border: none; border-radius: 16px; }
+QFrame#foot { background: transparent; border: none; }
+QLabel { color: #c0caf5; background: transparent; padding: 0 16px; }
+QLabel#clock { font-size: 32px; font-weight: 700; }
+QPushButton { background: transparent; color: #c0caf5; border: 2px solid transparent; border-radius: 12px;
+  font-size: 20px; font-weight: 700; padding: 3px 8px; }
+QPushButton:focus { background: #7aa2f7; border-color: #c0caf5; }
+QFrame#card { background: rgba(26, 27, 38, 190); border: 3px solid transparent; border-radius: 24px; }
+QFrame#card[on="true"] { border-color: #7aa2f7; }
+QLabel#title { font-size: 28px; font-weight: 700; padding: 0; }
+QLabel#key { font-size: 25px; color: #9aa5ce; padding: 0; }
+QLabel#value { font-size: 25px; font-weight: 700; padding: 0; }
+QLabel#hint { font-size: 22px; }
+QLabel#note { font-size: 24px; color: #7dcfff; }
+QListWidget { background: rgba(26, 27, 38, 205); border: none; border-radius: 24px; padding: 10px; outline: 0;
+  color: #c0caf5; font-size: 30px; font-weight: 700; }
+QListWidget::item { height: 68px; padding-left: 16px; border-radius: 16px; }
+QListWidget::item:selected { background: rgba(122, 162, 247, 150); color: #ffffff; }
+QLabel#typed { background: rgba(26, 27, 38, 220); border-radius: 16px; font-size: 32px; font-weight: 700; padding: 8px 18px; }
+QPushButton#kb { background: rgba(36, 40, 59, 235); border-radius: 12px; font-size: 30px; padding: 0; }
+QPushButton#kb:focus { background: #7aa2f7; color: #1a1b26; }
+QPushButton#kb:pressed { background: #bb9af7; }
+"""
+
+
+CHILDREN = []                    # kept, so ended programs are cleared away
+
+
+def run(*cmd):
+    CHILDREN[:] = [c for c in CHILDREN if c.poll() is None]
+    try:
+        child = subprocess.Popen(cmd, cwd=HOME, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        CHILDREN.append(child)
+        return child.pid
+    except OSError:
+        return False
+
+
+def pad_as_keys(on):
+    """Buttons act as keys and mouse (on), or go only to the game (off)."""
+    if shutil.which("xinput"):
+        subprocess.run(["xinput", "enable" if on else "disable", PAD],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def pictures():
+    try:
+        return sorted(f for f in os.listdir(PICTURES) if f.endswith(".jpg"))
+    except OSError:
+        return []
+
+
+def read(path, kind=str):
+    """One value from a system file, or None when it is missing or unreadable."""
+    try:
+        with open(path) as f:
+            return kind(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def first(pattern):
+    return next(iter(sorted(glob.glob(pattern))), "")
+
+
+def rate(b):
+    for unit in ("B", "K", "M"):
+        if b < 999.5 or unit == "M":
+            return f"{b:.1f}{unit}" if unit == "M" and b < 99.95 else f"{b:.0f}{unit}"
+        b /= 1024
+
+
+def size(mb):
+    return f"{mb / 1024:.1f}G" if mb >= 1000 else f"{mb:.0f}M"
+
+
+class Stats:
+    """Readings for the top bar and the details page. Missing ones stay None."""
+
+    def __init__(self):
+        self.bat = ""
+        for t in sorted(glob.glob(SYS + "/class/power_supply/*/type")):
+            if read(t) == "Battery":
+                self.bat = os.path.dirname(t)
+                break
+        zones = {(read(z + "/type") or "").lower(): z for z in glob.glob(SYS + "/class/thermal/thermal_zone*")}
+        self.heat = next((zones[n] for n in sorted(zones) if n.startswith("cpu")), "")
+        self.gpu = first(SYS + "/class/devfreq/*gpu*") or first(SYS + "/devices/*gpu*/devfreq/*gpu*")
+        self.cpu_old = self.net_old = None
+        self.cpu = self.down = self.up = 0
+        self.ssid = ""
+        self.fan = SYS + "/devices/pwm-fan/rpm_measured"
+        self.gpu_load = first(SYS + "/devices/*.gpu/load")
+        self.gpu_heat = next((zones[n] + "/temp" for n in sorted(zones) if n.startswith("gpu")), "")
+
+    def battery(self):
+        """Level, state, watts, minutes left, health and so on, as far as the chip tells."""
+        g = lambda n: read(f"{self.bat}/{n}", int) if self.bat else None
+        d = dict(level=g("capacity"), state=(read(self.bat + "/status") if self.bat else None) or "", volts=None,
+                 watts=None, minutes=None, health=None, full=None, design=None, temp=g("temp"), cycles=g("cycle_count"))
+        v, i, now = g("voltage_now"), g("current_now"), g("charge_now")
+        full, design = g("charge_full"), g("charge_full_design")
+        d["volts"] = v / 1e6 if v else None
+        if d["temp"] is not None:
+            d["temp"] /= 10
+        if full and design:
+            d.update(full=full / 1000, design=design / 1000, health=min(100, round(100 * full / design)))
+        if v and i is not None:
+            i = abs(i)
+            d["watts"] = v * i / 1e12
+            if now is None and full and d["level"] is not None:
+                now = full * d["level"] / 100
+            if i > 20000 and now is not None:
+                if d["state"] == "Charging":
+                    d["minutes"] = max(0, full - now) / i * 60 if full else None
+                elif d["state"] == "Discharging":
+                    d["minutes"] = now / i * 60
+        return d
+
+    def update(self):
+        try:
+            n = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+            total, idle = sum(n), n[3] + n[4]
+            if self.cpu_old and total > self.cpu_old[0]:
+                self.cpu = round(100 * (1 - (idle - self.cpu_old[1]) / (total - self.cpu_old[0])))
+            self.cpu_old = (total, idle)
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            rx = tx = 0
+            for line in open("/proc/net/dev").readlines()[2:]:
+                name, v = line.split(":", 1)
+                if name.strip().startswith(("wl", "eth", "en", "usb")):
+                    v = v.split()
+                    rx, tx = rx + int(v[0]), tx + int(v[8])
+            t = time.monotonic()
+            if self.net_old and t > self.net_old[0]:
+                s = t - self.net_old[0]
+                self.down, self.up = max(0, rx - self.net_old[1]) / s, max(0, tx - self.net_old[2]) / s
+            self.net_old = (t, rx, tx)
+        except (OSError, ValueError, IndexError):
+            pass
+
+    def memory(self):
+        try:
+            m = {k: int(v.split()[0]) / 1024 for k, v in (x.split(":") for x in open("/proc/meminfo"))}
+            return dict(used=m["MemTotal"] - m["MemAvailable"], total=m["MemTotal"], free=m["MemAvailable"],
+                        swap=m["SwapTotal"] - m["SwapFree"])
+        except (OSError, ValueError, KeyError, IndexError):
+            return None
+
+    def temperature(self):
+        t = read(self.heat + "/temp", int) if self.heat else None
+        return round(t / 1000) if t is not None else None
+
+    def clocks(self):
+        c = read(SYS + "/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", int)
+        g = read(self.gpu + "/cur_freq", int) if self.gpu else None
+        return (c // 1000 if c else None), (g // 1000000 if g else None)
+
+
+MODES = {"ultra": "ultra saver", "normal": "normal", "fast": "fast",
+         "oc-cpu": "overclock", "oc-gpu": "overclock", "oc-all": "overclock", "custom": "fine tuned"}
+
+
+def speed_info():
+    """Mode, highest processor and graphics clock this start allows, and the limits in use (MHz)."""
+    try:
+        w = subprocess.run(["sudo", "-n", "/usr/local/sbin/switch-speed", "info"],
+                           capture_output=True, text=True, timeout=4).stdout.split()
+        return w[0], int(w[1]) // 1000, int(w[2]) // 1000000, int(w[3]) // 1000, int(w[4]) // 1000000
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return "normal", 0, 0, 0, 0
+
+
+def speed():
+    try:
+        out = subprocess.run(["sudo", "-n", "/usr/local/sbin/switch-speed", "get"],
+                             capture_output=True, text=True, timeout=4).stdout.strip()
+        return out if out in MODES else "normal"
+    except (OSError, subprocess.SubprocessError):
+        return "normal"
+
+
+class Tile(QToolButton):
+    """Phone-style: an icon with its name, nothing behind it. The selected one gets a soft glow."""
+    SIZE = 96
+
+    def __init__(self, text, icon, fn, plain):
+        super().__init__()
+        self.setText(text)
+        self.setSizePolicy(self.sizePolicy().Expanding, self.sizePolicy().Expanding)
+        self.clicked.connect(fn)
+        self.art = self.square(icon) if isinstance(icon, QPixmap) else icon.pixmap(self.SIZE, self.SIZE)
+        if plain:
+            self.art = self.tint(self.art, "#ffffff")
+        self.shade = self.tint(self.art, "#05060c")
+        f = QFont("Hack")
+        f.setPixelSize(26)
+        f.setBold(True)
+        self.setFont(f)
+
+    @classmethod
+    def square(cls, pm):
+        """The middle of a game's cover with round corners."""
+        n, a = cls.SIZE, min(pm.width(), pm.height())
+        out = QPixmap(n, n)
+        out.fill(Qt.transparent)
+        q = QPainter(out)
+        q.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        q.setPen(Qt.NoPen)
+        q.setBrush(QBrush(pm.copy((pm.width() - a) // 2, (pm.height() - a) // 2, a, a).scaled(n, n, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)))
+        q.drawRoundedRect(QRectF(0, 0, n, n), 20, 20)
+        q.end()
+        return out
+
+    @staticmethod
+    def tint(pm, colour):
+        pm = QPixmap(pm)
+        q = QPainter(pm)
+        q.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        q.fillRect(pm.rect(), QColor(colour))
+        q.end()
+        return pm
+
+    def setText(self, text):
+        self.face = None
+        super().setText(text)
+
+    def resizeEvent(self, e):
+        self.face = None
+
+    def glow(self):
+        """Where the selection glow sits for this tile, on its page."""
+        w, h, n = self.width(), self.height(), self.SIZE
+        wide = min(w - 6, max(190, self.fontMetrics().horizontalAdvance(self.text()) + 36))
+        y = (h - n - 44) // 2
+        return QRectF(self.x() + (w - wide) / 2, self.y() + max(2, y - 12), wide, min(h - 4, n + 66))
+
+    def focusInEvent(self, e):
+        self.parentWidget().glide(self)
+
+    def focusOutEvent(self, e):
+        self.parentWidget().update()
+
+    def paintEvent(self, e):
+        if self.face is None:
+            self.face = QPixmap(self.size())
+            self.face.fill(Qt.transparent)
+            self.draw(QPainter(self.face))
+        QPainter(self).drawPixmap(0, 0, self.face)
+
+    def draw(self, q):
+        q.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        q.setFont(self.font())
+        w, h, n = self.width(), self.height(), self.SIZE
+        x, y = (w - n) // 2, (h - n - 44) // 2
+        q.setOpacity(0.28)                          # soft shadow, so icons stay clear on bright pictures
+        for d in (2, 4):
+            q.drawPixmap(x, y + d, n, n, self.shade)
+        q.setOpacity(1)
+        q.drawPixmap(x, y, n, n, self.art)
+        box = QRect(0, y + n + 6, w, 38)
+        q.setPen(QColor(5, 6, 12, 200))
+        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (1, 2), (-1, 2)):
+            q.drawText(box.translated(dx, dy), Qt.AlignCenter, self.text())
+        q.setPen(QColor("#ffffff"))
+        q.drawText(box, Qt.AlignCenter, self.text())
+        q.end()
+
+    def keyPressEvent(self, e):
+        e.ignore()                                  # Home handles every key
+
+
+PLAIN = {"im-youtube", "speedometer", "network-wireless", "audio-volume-high", "system-shutdown",
+         "system-suspend", "system-reboot", "go-previous", "battery-full", "media-seek-forward", "configure", "application-menu", "view-more-symbolic"}
+
+
+class Page(QWidget):
+    def __init__(self, tiles, cols=COLS, rows=0):
+        super().__init__(objectName="page")
+        self.cols, self.buttons, self.named = cols, [], {}
+        g = QGridLayout(self)
+        g.setSpacing(12)
+        g.setContentsMargins(0, 0, 0, 0)
+        for i, (text, icons, fn) in enumerate(tiles):
+            b = Tile(text, self.icon(icons), fn, icons[0] in PLAIN)
+            g.addWidget(b, i // cols, i % cols)
+            self.buttons.append(b)
+            self.named[text] = b
+            b.pressed.connect(b.setFocus)          # a touch moves the glow there too
+            b.pressed.connect(self.update)
+            b.released.connect(self.update)
+        self.spot, self.move_glow = QRectF(), QVariantAnimation(self)
+        self.move_glow.setDuration(170)
+        self.move_glow.setEasingCurve(QEasingCurve.OutCubic)
+        self.move_glow.valueChanged.connect(self.glow_at)
+        for c in range(cols):
+            g.setColumnStretch(c, 1)
+        for r in range(max(rows, (len(tiles) + cols - 1) // cols)):
+            g.setRowStretch(r, 1)
+
+    def glide(self, tile):
+        """The glow slides from where it is now to the chosen tile, also when the direction is held down."""
+        self.move_glow.stop()
+        if self.spot.isNull() or not self.isVisible():
+            return self.glow_at(tile.glow())
+        self.move_glow.setStartValue(self.spot)
+        self.move_glow.setEndValue(tile.glow())
+        self.move_glow.start()
+
+    def glow_at(self, r):
+        old, self.spot = self.spot, QRectF(r)
+        self.update(old.united(self.spot).toAlignedRect().adjusted(-4, -4, 4, 4))
+
+    def resizeEvent(self, e):
+        QTimer.singleShot(0, self.settle)
+
+    def settle(self):
+        t = next((b for b in self.buttons if b.hasFocus()), None)
+        if t:
+            self.move_glow.stop()
+            self.spot = t.glow()
+        self.update()
+
+    def paintEvent(self, e):
+        t = next((b for b in self.buttons if b.hasFocus() or b.isDown()), None)
+        if t is None or self.spot.isNull():
+            return
+        q = QPainter(self)
+        q.setRenderHint(QPainter.Antialiasing)
+        q.setPen(QPen(QColor("#c0caf5"), 3))
+        q.setBrush(QColor(187, 154, 247, 170) if t.isDown() else QColor(122, 162, 247, 120))
+        q.drawRoundedRect(self.spot, 26, 26)
+
+    @staticmethod
+    def icon(names):
+        for n in names:
+            if n.endswith(".jpg") and os.path.exists(n):
+                pm = QPixmap(n)
+                if not pm.isNull():
+                    return pm
+                continue
+            i = QIcon(n) if n.startswith("/") else QIcon.fromTheme(n)
+            if not i.isNull() and (not n.startswith("/") or os.path.exists(n)):
+                return i
+        return QIcon.fromTheme("applications-other")
+
+    def go(self, dx, dy):
+        cur = next((i for i, b in enumerate(self.buttons) if b.hasFocus()), 0)
+        n, c = len(self.buttons), self.cols
+        new = cur + dx if dx and (cur % c) + dx in range(c) else cur + dy * c
+        if dy > 0 and new >= n and cur // c < (n - 1) // c:
+            new = n - 1   # a shorter last row
+        if 0 <= new < n:
+            self.buttons[new].setFocus()
+
+
+class Windows:
+    """Which windows are open, and bringing one to the front even when it took long to open."""
+    def __init__(self):
+        x, P, U, L = ctypes.CDLL("libX11.so.6"), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long
+
+        class Event(ctypes.Structure):
+            _fields_ = [("type", ctypes.c_int), ("serial", U), ("send", ctypes.c_int), ("d", P), ("w", U), ("kind", U),
+                        ("fmt", ctypes.c_int), ("l", L * 5), ("pad", L * 16)]
+        self.Event, self.x = Event, x
+        x.XOpenDisplay.restype, x.XInternAtom.restype, x.XDefaultRootWindow.restype = P, U, U
+        x.XInternAtom.argtypes, x.XDefaultRootWindow.argtypes = [P, ctypes.c_char_p, ctypes.c_int], [P]
+        x.XSendEvent.argtypes, x.XSync.argtypes, x.XFree.argtypes = [P, U, ctypes.c_int, L, P], [P, ctypes.c_int], [P]
+        x.XGetWindowProperty.argtypes = [P, U, U, L, L, ctypes.c_int, U] + [P] * 5
+        self.quiet = ctypes.CFUNCTYPE(ctypes.c_int, P, P)(lambda d, e: 0)       # a window may close while it is being read
+        x.XSetErrorHandler(self.quiet)
+        self.d = x.XOpenDisplay(None)
+        self.root = x.XDefaultRootWindow(self.d) if self.d else 0
+
+    def get(self, w, name):
+        if not self.d:
+            return None, 0
+        kind, fmt, n, left, data = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        self.x.XGetWindowProperty(self.d, w, self.x.XInternAtom(self.d, name, 0), 0, 1024, 0, 0, *map(ctypes.byref, (kind, fmt, n, left, data)))
+        if not data.value:
+            return None, 0
+        out = ctypes.string_at(data.value, n.value * 8 if fmt.value == 32 else n.value)
+        self.x.XFree(data)
+        return out, n.value
+
+    def all(self):
+        out, n = self.get(self.root, b"_NET_CLIENT_LIST")
+        ids = [int.from_bytes(out[i * 8:i * 8 + 8], "little") for i in range(n)] if out else []
+        return [w for w in ids if not any(k in self.name(w) for k in ("switch-home", "onboard"))]
+
+    def name(self, w):
+        return (self.get(w, b"WM_CLASS")[0] or b"").decode("utf-8", "replace").lower()
+
+    def title(self, w):
+        return (self.get(w, b"_NET_WM_NAME")[0] or self.get(w, b"WM_NAME")[0] or b"").decode("utf-8", "replace")
+
+    def pid(self, w):
+        out, n = self.get(w, b"_NET_WM_PID")
+        return int.from_bytes(out[:4], "little") if n else 0
+
+    def active(self):
+        out, n = self.get(self.root, b"_NET_ACTIVE_WINDOW")
+        return int.from_bytes(out[:8], "little") if n else 0
+
+    def keep(self, w):
+        """The screen keeps the picture of this window while it is covered, so it is back at once instead of black first."""
+        try:
+            c = ctypes.CDLL("libXcomposite.so.1")
+            c.XCompositeRedirectWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+            c.XCompositeRedirectWindow(self.d, w, 0)
+            self.x.XSync(self.d, 0)
+        except (OSError, AttributeError):
+            pass
+
+    def front(self, w):
+        self.tell(w, b"_NET_ACTIVE_WINDOW")
+
+    def close(self, w):
+        self.tell(w, b"_NET_CLOSE_WINDOW")
+
+    def tell(self, w, what):
+        e = self.Event(type=33, send=1, d=self.d, w=w, kind=self.x.XInternAtom(self.d, what, 0), fmt=32)
+        e.l[0] = 2 if what == b"_NET_ACTIVE_WINDOW" else 0          # 2: asked for by the person, never held back
+        self.x.XSendEvent(self.d, self.root, 0, (1 << 19) | (1 << 20), ctypes.byref(e))
+        self.x.XSync(self.d, 0)
+
+
+BASE = "/usr/local/share/switch-apps.base"          # the programs that were here from the start
+NOT_GAMES = ("Proton", "Steam Linux Runtime", "Steamworks", "SteamVR")
+
+
+def steam_leftovers():
+    """Steam leaves 26 MB of memory behind with every start. Gone as soon as Steam is closed."""
+    left = glob.glob("/dev/shm/u%d-Shm_*" % os.getuid())
+    if left and subprocess.run(["pgrep", "-x", "steam|steamwebhelper"], stdout=subprocess.DEVNULL).returncode == 1:
+        for f in left:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+
+def pad_file():
+    """Where the console's own buttons arrive."""
+    for d in glob.glob("/sys/class/input/event*/device/name"):
+        if read(d, str) == PAD:
+            return "/dev/input/" + d.split("/")[4]
+    return None
+
+
+def app_places():
+    return ["/usr/share/applications", "/var/lib/flatpak/exports/share/applications",
+            os.path.join(HOME, ".local/share/flatpak/exports/share/applications"), os.path.join(HOME, ".local/share/applications")]
+
+
+def steam_places():
+    """The Steam folder, and the ones on the SD card."""
+    first = os.path.join(HOME, ".local/share/Steam/steamapps")
+    try:
+        more = re.findall(r'"path"\s+"([^"]+)"', open(os.path.join(first, "libraryfolders.vdf")).read())
+    except OSError:
+        more = []
+    return list(dict.fromkeys([first] + [os.path.join(m, "steamapps") for m in more]))
+
+
+def new_apps():
+    """Everything added later: (name, icons, command, is it a game). Games first, then apps, by name."""
+    found = {}
+    for d in steam_places():
+        for f in glob.glob(d + "/appmanifest_*.acf"):
+            try:
+                v = dict(re.findall(r'"(appid|name|StateFlags)"\s+"([^"]*)"', open(f, errors="replace").read()))
+                if int(v["StateFlags"]) & 4 and not v["name"].startswith(NOT_GAMES):
+                    art = [a for n in ("library_600x900", "library_capsule", "header") for a in
+                           glob.glob(f"{HOME}/.local/share/Steam/appcache/librarycache/{v['appid']}*/**/{n}*.jpg", recursive=True) +
+                           glob.glob(f"{HOME}/.local/share/Steam/appcache/librarycache/{v['appid']}_{n}*.jpg")]
+                    found[v["name"]] = (v["name"], art[:1] + ["steam"], [STEAM, "steam://rungameid/" + v["appid"]], True)
+            except (OSError, KeyError, ValueError):
+                pass
+    try:
+        known = set(open(BASE).read().split("\n"))
+    except OSError:
+        return []                       # without the list everything would look new
+    for d in app_places():
+        for f in sorted(glob.glob(d + "/*.desktop")):
+            n = os.path.basename(f)
+            if (d == "/usr/share/applications" and n in known) or n in ("steam.desktop", "switch-youtube.desktop"):
+                continue
+            c = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                c.read(f, encoding="utf-8")
+                e = c["Desktop Entry"]
+                if e.get("Type") != "Application" or any(e.get(k, "false").lower() == "true" for k in ("NoDisplay", "Hidden", "Terminal")):
+                    continue
+                cmd = [a for a in shlex.split(e["Exec"]) if not re.fullmatch(r"%[a-zA-Z]|@@u?", a)]
+                found.setdefault(e["Name"], (e["Name"], [e.get("Icon", "") or "applications-other"], cmd, "rungameid" in e["Exec"] or "moonlight" in e["Exec"]))
+            except (configparser.Error, KeyError, ValueError, OSError):
+                pass
+    return sorted(found.values(), key=lambda a: (not a[3], a[0].lower()))
+
+
+LEFTOVERS = ("kded5", "kactivitymanage", "kscreen_backend", "kglobalaccel5", "kioslave5", "baloo_file")
+
+
+def processes():
+    """Every program of this person: {number: (session, short name, memory in kB)}."""
+    found, me = {}, os.getuid()
+    for d in glob.glob("/proc/[0-9]*"):
+        try:
+            if os.stat(d).st_uid != me:
+                continue
+            rest = open(d + "/stat").read()
+            name, f = rest[rest.index("(") + 1:rest.rindex(")")], rest[rest.rindex(")") + 2:].split()
+            if f[0] == "Z":
+                continue
+            # what would come free: its own memory, without the parts it shares with others
+            own = re.findall(r"^Rss(?:Anon|Shmem):\s+(\d+)", open(d + "/status").read(), re.M)
+            found[int(d[6:])] = (int(f[3]), name, sum(map(int, own)))
+        except (OSError, ValueError):
+            pass
+    return found
+
+
+SPEAKER = "alsa_output.platform-sound.HiFi__hw_tegrasndt210ref__sink"
+
+
+def to_sound(level):
+    """Slider 0-100 to the sound server's per cent, whose lower half is nearly silent."""
+    return 0 if level <= 0 else round(100 * 10 ** (-0.6 * (1 - level / 100)))
+
+
+def to_level(per_cent):
+    return 0 if per_cent < 1 else max(1, min(100, round(100 * (1 + math.log10(per_cent / 100) / 0.6))))
+
+
+class Mixer(QObject):
+    """One open line to the sound server: the volume follows the finger at once, and nothing has to be started for it."""
+    heard, lost = pyqtSignal(), pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        self.name, self.channels, self.value, self.muted = b"", 2, None, False
+        self.ready, self.busy, self.want, self.sent, self.ctx = False, False, None, None, None
+        try:
+            p = ctypes.CDLL("libpulse.so.0")
+        except OSError:
+            return
+        P, I, U, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.CFUNCTYPE
+        for name, back, takes in (("threaded_mainloop_new", P, []), ("threaded_mainloop_start", I, [P]), ("threaded_mainloop_get_api", P, [P]),
+                                  ("threaded_mainloop_lock", None, [P]), ("threaded_mainloop_unlock", None, [P]), ("context_new", P, [P, ctypes.c_char_p]),
+                                  ("context_connect", I, [P, ctypes.c_char_p, I, P]), ("context_set_state_callback", None, [P, P, P]),
+                                  ("context_set_subscribe_callback", None, [P, P, P]), ("context_get_state", I, [P]), ("context_unref", None, [P]),
+                                  ("context_subscribe", P, [P, I, P, P]), ("context_get_server_info", P, [P, P, P]), ("operation_unref", None, [P]),
+                                  ("context_get_sink_info_by_name", P, [P, ctypes.c_char_p, P, P]),
+                                  ("context_set_sink_mute_by_name", P, [P, ctypes.c_char_p, I, P, P]),
+                                  ("context_set_sink_volume_by_name", P, [P, ctypes.c_char_p, P, P, P])):
+            f = getattr(p, "pa_" + name)
+            f.restype, f.argtypes = back, takes
+        self.p = p
+        self.on_state, self.on_news = F(None, P, P)(self.state), F(None, P, I, U, P)(self.news)        # kept, the library calls them later
+        self.on_server, self.on_sink, self.on_done = F(None, P, P, P)(self.server), F(None, P, P, I, P)(self.sink), F(None, P, I, P)(self.done)
+        self.loop = p.pa_threaded_mainloop_new()
+        p.pa_threaded_mainloop_start(self.loop)
+        self.lost.connect(lambda: QTimer.singleShot(2000, self.connect_))
+        self.connect_()
+
+    def connect_(self):
+        p = self.p
+        p.pa_threaded_mainloop_lock(self.loop)
+        if self.ctx:
+            p.pa_context_set_state_callback(self.ctx, None, None)
+            p.pa_context_unref(self.ctx)
+        self.busy = False
+        self.ctx = p.pa_context_new(p.pa_threaded_mainloop_get_api(self.loop), b"switch-home")
+        p.pa_context_set_state_callback(self.ctx, self.on_state, None)
+        failed = p.pa_context_connect(self.ctx, None, 1, None) < 0
+        p.pa_threaded_mainloop_unlock(self.loop)
+        if failed:
+            self.lost.emit()
+
+    def go(self, op):
+        if op:
+            self.p.pa_operation_unref(op)
+
+    # -- called by the library, in its own thread
+    def state(self, c, _):
+        now = self.p.pa_context_get_state(c)
+        self.ready = now == 4
+        if now == 4:
+            self.p.pa_context_set_subscribe_callback(c, self.on_news, None)
+            self.go(self.p.pa_context_subscribe(c, 0x81, None, None))         # the outputs, and which of them is used
+            self.go(self.p.pa_context_get_server_info(c, self.on_server, None))
+        elif now in (5, 6):
+            self.lost.emit()
+
+    def news(self, c, kind, index, _):
+        if not self.busy:                       # while the finger moves, the answers are its own changes
+            self.go(self.p.pa_context_get_server_info(c, self.on_server, None))
+
+    def server(self, c, info, _):
+        name = ctypes.c_char_p.from_address(info + 48).value if info else None
+        if name:
+            self.name = SPEAKER.encode() if name == b"switch_loud" else name       # in loud mode still the speaker itself
+            self.go(self.p.pa_context_get_sink_info_by_name(c, self.name, self.on_sink, None))
+
+    def sink(self, c, info, last, _):
+        if last or not info or self.busy:
+            return
+        self.channels = ctypes.c_uint8.from_address(info + 172).value
+        self.value = to_level(round(100 * ctypes.c_uint32.from_address(info + 176).value / 65536))
+        self.muted = bool(ctypes.c_int.from_address(info + 304).value)
+        self.heard.emit()
+
+    def done(self, c, ok, _):
+        self.busy = False
+        if self.want != self.sent:
+            self.push()
+
+    # -- for the screen
+    def push(self):
+        if self.busy or not self.ready or not self.name:
+            return
+        self.busy, self.sent = True, self.want
+        v = struct.pack("B3x32I", self.channels, *[to_sound(self.sent) * 65536 // 100] * 32)
+        self.go(self.p.pa_context_set_sink_mute_by_name(self.ctx, self.name, 0, None, None))
+        self.go(self.p.pa_context_set_sink_volume_by_name(self.ctx, self.name, v, self.on_done, None))
+
+    def set(self, level):
+        """Only the newest wish counts: one change is on its way at a time."""
+        self.value, self.muted, self.want = level, False, level
+        if self.ready:
+            self.p.pa_threaded_mainloop_lock(self.loop)
+            self.push()
+            self.p.pa_threaded_mainloop_unlock(self.loop)
+
+
+def draw_icon(q, kind, c, colour, level=100):
+    """A sun or a speaker, 30 px, around the point c."""
+    q.setPen(QPen(QColor(colour), 3, Qt.SolidLine, Qt.RoundCap))
+    q.setBrush(Qt.NoBrush)
+    if kind == "sun":
+        for n in range(8):
+            a = QPointF(math.cos(n * math.pi / 4), math.sin(n * math.pi / 4))
+            q.drawLine(c + 11 * a, c + 15 * a)
+    elif kind == "recent":              # two cards, one behind the other
+        q.drawRoundedRect(QRectF(c.x() - 12, c.y() - 7, 17, 19), 4, 4)
+        q.drawPolyline(*[c + QPointF(x, y) for x, y in ((-6, -12), (8, -12), (11, -9), (11, 6))])
+        return
+    elif level == 0:
+        q.drawLine(c + QPointF(6, -5), c + QPointF(15, 5))
+        q.drawLine(c + QPointF(6, 5), c + QPointF(15, -5))
+    else:
+        for r in (7, 13) if level > 40 else (7,):
+            q.drawArc(QRectF(c.x() + 1 - r, c.y() - r, 2 * r, 2 * r), -50 * 16, 100 * 16)
+    q.setPen(Qt.NoPen)
+    q.setBrush(QColor(colour))
+    if kind == "sun":
+        q.drawEllipse(c, 6.5, 6.5)
+    else:
+        q.drawPolygon(*[c + QPointF(x, y) for x, y in ((-15, -5), (-9, -5), (-1, -12), (-1, 12), (-9, 5), (-15, 5))])
+
+
+class Osd(QWidget):
+    """Shows the volume over everything, also over a game, while the volume buttons are pressed."""
+    def __init__(self):
+        super().__init__(None, Qt.ToolTip | Qt.FramelessWindowHint | Qt.X11BypassWindowManagerHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setGeometry(400, 24, 480, 64)
+        self.level, self.away = 0, QTimer(self)
+        self.away.setSingleShot(True)
+        self.away.timeout.connect(self.hide)
+
+    def pop(self, level):
+        self.level = level
+        self.show()
+        self.raise_()
+        self.update()
+        self.away.start(1500)
+
+    def paintEvent(self, e):
+        q = QPainter(self)
+        q.setRenderHint(QPainter.Antialiasing)
+        q.fillRect(self.rect(), QColor("#1a1b26"))
+        draw_icon(q, "speaker", QPointF(38, 32), "#7dcfff", self.level)
+        q.setBrush(QColor(86, 95, 137))
+        q.drawRoundedRect(QRectF(72, 26, 300, 12), 6, 6)
+        q.setBrush(QColor("#7dcfff"))
+        q.drawRoundedRect(QRectF(72, 26, 3 * self.level, 12), 6, 6)
+        f = self.font()
+        f.setPixelSize(24)
+        f.setBold(True)
+        q.setFont(f)
+        q.setPen(QColor("#c0caf5"))
+        q.drawText(QRectF(380, 0, 84, 64), Qt.AlignVCenter | Qt.AlignRight, f"{self.level}%")
+
+
+class Light(QAbstractSlider):
+    """Brightness: a small sun at the bottom. A tap or A opens the slider; it closes by itself."""
+    FILE = "/sys/class/backlight/backlight/brightness"
+    ICON, COLOUR = "sun", "#e0af68"
+    opened = pyqtSignal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self.open = False
+        self.setFixedSize(66, 54)
+        self.shut = QTimer(self)
+        self.shut.setSingleShot(True)
+        self.shut.timeout.connect(lambda: self.show_slider(False))
+        self.setRange(0, 100)
+        self.setSingleStep(5)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setup()
+        self.follow()
+        self.valueChanged.connect(self.use)
+
+    def setup(self):
+        self.top = read(self.FILE.replace("/brightness", "/max_brightness"), int) or 255
+
+    def show_slider(self, on):
+        if on:
+            self.follow()
+            self.shut.start(4000)
+        else:
+            self.shut.stop()
+        self.open = on
+        self.setFixedSize(470 if on else 66, 54)
+        self.opened.emit(on)
+        self.update()
+
+    def follow(self):
+        """Shows the real brightness, also after Ultra saver or a sleep changed it."""
+        now = read(self.FILE, int)
+        if now is not None and not self.isSliderDown() and now != self.level(self.value()):
+            self.blockSignals(True)
+            self.setValue(round(100 * (max(0, now - 4) / (self.top - 4)) ** 0.5))
+            self.blockSignals(False)
+            self.update()
+
+    def level(self, v):
+        return round(4 + (self.top - 4) * (v / 100) ** 2)        # the eye sees equal steps; 4 = the lowest that is still readable
+
+    def use(self, v):
+        self.shut.start(4000)
+        try:
+            with open(self.FILE, "w") as f:
+                f.write(str(self.level(v)))
+        except OSError:
+            pass
+        self.update()
+
+    def track(self):
+        return QRectF(62, 21, self.width() - 62 - 90, 12)
+
+    def at(self, x):
+        t = self.track()
+        self.setValue(round(100 * min(1, max(0, (x - t.left()) / t.width()))))
+
+    def mousePressEvent(self, e):
+        self.setFocus()
+        if not self.open or (e.x() < 52 and self.focusPolicy() != Qt.NoFocus):       # the sun opens and closes it
+            return self.show_slider(not self.open)
+        self.setSliderDown(True)
+        self.shut.stop()
+        self.at(e.x())
+
+    def mouseMoveEvent(self, e):
+        if self.isSliderDown():
+            self.at(e.x())
+
+    def mouseReleaseEvent(self, e):
+        self.setSliderDown(False)
+        if self.open:
+            self.shut.start(4000)
+
+    def keyPressEvent(self, e):
+        e.ignore()                      # the home screen moves it, so up always leads back
+
+    def focusInEvent(self, e):
+        self.update()
+
+    def focusOutEvent(self, e):
+        self.show_slider(False)
+
+    def paintEvent(self, e):
+        q, t = QPainter(self), self.track()
+        q.setRenderHint(QPainter.Antialiasing)
+        q.setPen(QPen(QColor("#c0caf5"), 3) if self.hasFocus() else Qt.NoPen)
+        q.setBrush(QColor(122, 162, 247, 120) if self.hasFocus() else QColor(20, 21, 32, 195))
+        q.drawRoundedRect(QRectF(self.rect()).adjusted(2, 2, -2, -2), 16, 16)
+        draw_icon(q, self.ICON, QPointF(33, 27), self.COLOUR, self.value())
+        if not self.open:
+            return
+        x = t.left() + t.width() * self.value() / 100
+        q.setBrush(QColor(86, 95, 137))
+        q.drawRoundedRect(t, 6, 6)
+        q.setBrush(QColor(self.COLOUR))
+        q.drawRoundedRect(QRectF(t.left(), t.top(), x - t.left(), t.height()), 6, 6)
+        q.setBrush(QColor("#ffffff"))
+        q.drawEllipse(QPointF(x, t.center().y()), 15, 15)
+        f = self.font()
+        f.setPixelSize(22)
+        f.setBold(True)
+        q.setFont(f)
+        q.setPen(QColor("#c0caf5"))
+        q.drawText(QRectF(t.right() + 10, 0, 66, self.height()), Qt.AlignVCenter | Qt.AlignRight, f"{self.value()}%")
+
+
+class Cards(QPushButton):
+    """The small button that opens the recent apps."""
+    def __init__(self, fn):
+        super().__init__()
+        self.setFixedSize(66, 54)
+        self.clicked.connect(fn)
+
+    def keyPressEvent(self, e):
+        e.ignore()
+
+    def paintEvent(self, e):
+        q = QPainter(self)
+        q.setRenderHint(QPainter.Antialiasing)
+        lit = self.hasFocus() or self.isDown()
+        q.setPen(QPen(QColor("#c0caf5"), 3) if lit else Qt.NoPen)
+        q.setBrush(QColor(122, 162, 247, 120) if lit else QColor(26, 27, 38, 150))
+        q.drawRoundedRect(QRectF(self.rect()).adjusted(2, 2, -2, -2), 18, 18)
+        draw_icon(q, "recent", QPointF(33, 27), "#bb9af7")
+
+
+class Volume(Light):
+    """The same for the sound: a small speaker that opens a slider."""
+    ICON, COLOUR = "speaker", "#7dcfff"
+
+    mixer = None
+
+    def setup(self):
+        self.moved = 0
+        if not Volume.mixer:
+            Volume.mixer = Mixer()
+        self.mixer.heard.connect(self.follow)
+
+    def follow(self):
+        if self.mixer.value is not None and not self.isSliderDown() and time.time() - self.moved > .4:
+            self.show_level(0 if self.mixer.muted else self.mixer.value)
+
+    def show_level(self, v):
+        if v != self.value():
+            self.blockSignals(True)
+            self.setValue(v)
+            self.blockSignals(False)
+            self.update()
+
+    def use(self, v):
+        self.shut.start(4000)
+        self.moved = time.time()
+        self.mixer.set(v)
+        self.update()
+
+    def step(self, by):
+        if self.mixer.value is None:
+            return None
+        v = max(0, min(100, 5 * round(((0 if self.mixer.muted and by > 0 else self.mixer.value) + by) / 5)))
+        self.mixer.set(v)
+        self.mixer.heard.emit()
+        return v
+
+
+class Edge(QObject):
+    """An invisible strip along the bottom of the screen while an app is in front. A swipe up from there opens the shelf; a tap goes on to the app."""
+    HIGH = 16
+    swiped = pyqtSignal()
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        x, P, U, I = ctypes.CDLL("libX11.so.6"), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+        x.XOpenDisplay.restype, x.XDefaultRootWindow.restype, x.XCreateWindow.restype = P, U, U
+        x.XDefaultRootWindow.argtypes, x.XConnectionNumber.argtypes, x.XPending.argtypes, x.XFlush.argtypes = [P], [P], [P], [P]
+        x.XCreateWindow.argtypes = [P, U, I, I, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, I, ctypes.c_uint, P, U, P]
+        x.XNextEvent.argtypes = [P, P]
+        for f in (x.XMapRaised, x.XUnmapWindow, x.XRaiseWindow):
+            f.argtypes = [P, U]
+        self.x, self.d, self.on, self.from_y, self.done = x, x.XOpenDisplay(None), False, None, False
+        if not self.d:
+            return
+        # XSetWindowAttributes: event_mask is at 72, override_redirect at 88
+        want = ctypes.create_string_buffer(112)
+        struct.pack_into("l", want, 72, (1 << 2) | (1 << 3) | (1 << 8))          # press, release, moves with the finger down
+        struct.pack_into("i", want, 88, 1)
+        self.w = x.XCreateWindow(self.d, x.XDefaultRootWindow(self.d), 0, 720 - self.HIGH, 1280, self.HIGH, 0, 0, 2, None, (1 << 9) | (1 << 11), want)
+        self.hear = QSocketNotifier(x.XConnectionNumber(self.d), QSocketNotifier.Read, self)
+        self.hear.activated.connect(self.read)
+        self.above = QTimer(self)               # an app that opens later must not cover it
+        self.above.timeout.connect(self.lift)
+
+    def set(self, on):
+        if not self.d or on == self.on:
+            return
+        self.on = on
+        (self.x.XMapRaised if on else self.x.XUnmapWindow)(self.d, self.w)
+        self.x.XFlush(self.d)
+        self.above.start(1000) if on else self.above.stop()
+
+    def lift(self):
+        self.x.XRaiseWindow(self.d, self.w)
+        self.x.XFlush(self.d)
+
+    def read(self, *_):
+        e = ctypes.create_string_buffer(192)
+        while self.x.XPending(self.d):
+            self.x.XNextEvent(self.d, e)
+            kind = struct.unpack_from("i", e, 0)[0]
+            if kind not in (4, 5, 6):
+                continue
+            px, py = struct.unpack_from("ii", e, 72)
+            if kind == 4:
+                self.from_y, self.done = py, False
+            elif self.from_y is not None and not self.done and self.from_y - py > 30:
+                self.done = True
+                self.swiped.emit()
+            elif kind == 5:
+                if not self.done and self.from_y is not None and abs(self.from_y - py) < 12:
+                    self.pass_on(px, py)
+                self.from_y = None
+
+    def pass_on(self, px, py):
+        """Just a tap: the app underneath gets it."""
+        try:
+            t = ctypes.CDLL("libXtst.so.6")
+        except OSError:
+            return
+        t.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+        t.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        self.set(False)
+        t.XTestFakeMotionEvent(self.d, -1, px, py, 0)
+        t.XTestFakeButtonEvent(self.d, 1, 1, 0)
+        t.XTestFakeButtonEvent(self.d, 1, 0, 40)
+        self.x.XFlush(self.d)
+        QTimer.singleShot(200, lambda: self.set(self.parent().away()))
+
+
+def always_open(kind):
+    """The brightness or volume slider of the home screen, but it stays open."""
+    class Open(kind):
+        def show_slider(self, on):
+            self.open = True
+            self.setFixedSize(500, 54)
+            self.update()
+    s = Open()
+    s.setFocusPolicy(Qt.NoFocus)
+    s.show_slider(True)
+    return s
+
+
+class Shelf(QWidget):
+    """Volume, brightness and recent apps over any app. It slides up, and away again by itself; the app stays full screen under it."""
+    HIGH = 84
+
+    def __init__(self, home):
+        super().__init__(None, Qt.ToolTip | Qt.FramelessWindowHint | Qt.X11BypassWindowManagerHint | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.home, self.down_at = home, None
+        self.sound, self.light, self.cards = always_open(Volume), always_open(Light), Cards(self.recent)
+        self.cards.setFocusPolicy(Qt.NoFocus)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(24, 14, 24, 8)
+        h.setSpacing(18)
+        h.addStretch(1)
+        for w in (self.light, self.cards, self.sound):
+            h.addWidget(w)
+            w.installEventFilter(self)
+        h.addStretch(1)
+        self.setGeometry(0, 720, 1280, self.HIGH)
+        self.move_to = QVariantAnimation(self)
+        self.move_to.setDuration(180)
+        self.move_to.setEasingCurve(QEasingCurve.OutCubic)
+        self.move_to.valueChanged.connect(lambda y: self.move(0, int(y)))
+        self.move_to.finished.connect(self.arrived)
+        self.rest = QTimer(self)
+        self.rest.setSingleShot(True)
+        self.rest.timeout.connect(self.leave)
+
+    def come(self):
+        self.sound.follow()
+        self.light.follow()
+        self.home.edge.set(False)
+        if not self.isVisible():
+            self.move(0, 720)
+            self.show()
+        self.raise_()
+        self.glide(720 - self.HIGH)
+        self.rest.start(4000)
+
+    def leave(self):
+        self.rest.stop()
+        if self.isVisible():
+            self.glide(720)
+
+    def glide(self, y):
+        self.move_to.stop()
+        self.move_to.setStartValue(float(self.y()))
+        self.move_to.setEndValue(float(y))
+        self.move_to.start()
+
+    def arrived(self):
+        if self.y() >= 720:
+            self.hide()
+            self.home.edge.set(self.home.away())
+
+    def gone(self):
+        self.move_to.stop()
+        self.rest.stop()
+        self.hide()
+
+    def recent(self):
+        self.gone()                     # not on the picture of the app
+        QTimer.singleShot(80, self.home.show_recent)
+
+    def eventFilter(self, w, e):
+        if e.type() in (QEvent.MouseButtonPress, QEvent.MouseMove):
+            self.rest.stop()
+        elif e.type() == QEvent.MouseButtonRelease:
+            self.rest.start(4000)
+        return False
+
+    def mousePressEvent(self, e):
+        self.down_at = e.globalPos().y()
+
+    def mouseMoveEvent(self, e):
+        if self.down_at is not None and e.globalPos().y() - self.down_at > 20:
+            self.down_at = None
+            self.leave()
+
+    def paintEvent(self, e):
+        q = QPainter(self)
+        q.fillRect(self.rect(), QColor("#1a1b26"))
+        q.fillRect(QRectF(0, 0, self.width(), 2), QColor("#3b4261"))
+        q.setRenderHint(QPainter.Antialiasing)
+        q.setPen(Qt.NoPen)
+        q.setBrush(QColor("#565f89"))
+        q.drawRoundedRect(QRectF(600, 7, 80, 5), 2.5, 2.5)
+
+
+class Recent(QWidget):
+    """The open apps as cards: A or a tap goes back to one, a swipe up, Up or the cross closes it."""
+    W, H, GAP = 372, 356, 26
+    buttons = ()
+
+    def __init__(self, home):
+        super().__init__(objectName="page")
+        self.home, self.apps, self.at, self.pos, self.free = home, [], 0, 0.0, ""
+        self.grab_at, self.lift, self.going = None, 0, {}
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.glide = QVariantAnimation(self)
+        self.glide.setDuration(220)
+        self.glide.setEasingCurve(QEasingCurve.OutCubic)
+        self.glide.valueChanged.connect(self.moved)
+
+    def moved(self, v):
+        self.pos = v
+        self.update()
+
+    def load(self, apps, free):
+        """apps: dicts with key, name, icon, shot, mb."""
+        keep = self.apps[self.at]["key"] if self.apps and self.at < len(self.apps) else None
+        self.apps, self.free = apps, free
+        keys = [a["key"] for a in apps]
+        self.at = keys.index(keep) if keep in keys else min(self.at, max(0, len(apps) - 1))
+        self.going = {k: v for k, v in self.going.items() if k in keys and time.time() - v < 25}
+        if self.glide.state() != QVariantAnimation.Running and not self.grab_at:
+            self.pos = float(self.at)
+        self.update()
+
+    def choose(self, i):
+        self.at = max(0, min(len(self.apps) - 1, i))
+        self.glide.stop()
+        self.glide.setStartValue(float(self.pos))
+        self.glide.setEndValue(float(self.at))
+        self.glide.start()
+
+    def card(self, i):
+        x = self.width() / 2 - self.W / 2 + (i - self.pos) * (self.W + self.GAP)
+        return QRectF(x, 62 - (self.lift if i == self.at else 0), self.W, self.H)
+
+    def cross(self, i):
+        r = self.card(i)
+        return QRectF(r.right() - 58, r.top() + 2, 56, 56)
+
+    def all_box(self):
+        return QRectF(self.width() / 2 - 130, self.height() - 62, 260, 56)
+
+    def close(self, i):
+        if 0 <= i < len(self.apps) and self.apps[i]["key"] not in self.going:
+            self.going[self.apps[i]["key"]] = time.time()
+            self.home.close_app(self.apps[i])
+            self.update()
+
+    def press(self, k):
+        """A key from Home. True when it was used here."""
+        if k == Qt.Key_Left and self.at > 0:
+            self.choose(self.at - 1)
+        elif k == Qt.Key_Right and self.at < len(self.apps) - 1:
+            self.choose(self.at + 1)
+        elif k == Qt.Key_Up:
+            self.close(self.at)
+        elif k in (Qt.Key_Return, Qt.Key_Enter) and self.apps:
+            self.home.back_to(self.apps[self.at])
+        elif k == Qt.Key_Down and self.apps:
+            self.home.close_all()
+        elif k not in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Return, Qt.Key_Enter, Qt.Key_Down):
+            return False
+        return True
+
+    def mousePressEvent(self, e):
+        self.glide.stop()
+        self.grab_at, self.way, self.from_pos = e.pos(), None, self.pos
+        i = next((i for i in range(len(self.apps)) if self.card(i).contains(QPointF(e.pos()))), None)
+        self.hit = i
+
+    def mouseMoveEvent(self, e):
+        if not self.grab_at:
+            return
+        d = e.pos() - self.grab_at
+        if self.way is None and d.manhattanLength() > 18:
+            self.way = "side" if abs(d.x()) > abs(d.y()) else "up"
+            if self.way == "up" and self.hit is not None:
+                self.at = self.hit
+        if self.way == "side":
+            self.pos = max(-.4, min(len(self.apps) - .6, self.from_pos - d.x() / (self.W + self.GAP)))
+        elif self.way == "up" and self.hit is not None:
+            self.lift = max(0, -d.y())
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        p, way, up = QPointF(e.pos()), getattr(self, "way", None), self.lift
+        self.grab_at, self.lift = None, 0
+        if way == "side":
+            fast = (self.from_pos - self.pos)
+            self.choose(round(self.pos - .25 * (1 if fast > 0 else -1)))
+        elif way == "up":
+            if up > 110:
+                self.close(self.at)
+        elif self.apps and self.all_box().contains(p):
+            self.home.close_all()
+        elif self.hit is not None:
+            if self.cross(self.hit).contains(p):
+                self.close(self.hit)
+            else:
+                self.home.back_to(self.apps[self.hit])
+        else:
+            self.home.show_page(self.home.main)
+        self.update()
+
+    def words(self, q, size, colour, box, how, text):
+        f = QFont("Hack")
+        f.setPixelSize(size)
+        f.setBold(True)
+        q.setFont(f)
+        q.setPen(QColor(colour))
+        q.drawText(box, how, q.fontMetrics().elidedText(text, Qt.ElideRight, int(box.width())))
+
+    def paintEvent(self, e):
+        q = QPainter(self)
+        q.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        q.fillRect(self.rect(), QColor(16, 17, 26, 150))
+        self.words(q, 22, "#a9b1d6", QRectF(20, 6, self.width() - 40, 34), Qt.AlignCenter, self.free)
+        if not self.apps:
+            return self.words(q, 28, "#ffffff", QRectF(0, 0, self.width(), self.height()), Qt.AlignCenter, "No apps are open")
+        for i, a in enumerate(self.apps):
+            r, on = self.card(i), i == self.at
+            if r.right() < 0 or r.left() > self.width():
+                continue
+            q.setOpacity(.35 if a["key"] in self.going else max(.25, 1 - self.lift / 420) if on else .8)
+            q.setPen(QPen(QColor("#7aa2f7" if on else "#3b4261"), 4 if on else 2))
+            q.setBrush(QColor("#1a1b26"))
+            q.drawRoundedRect(r, 22, 22)
+            q.drawPixmap(QPointF(r.x() + 14, r.y() + 10), a["icon"])
+            self.words(q, 23, "#ffffff", QRectF(r.x() + 64, r.y() + 6, r.width() - 126, 48), Qt.AlignVCenter, a["name"])
+            q.setPen(QPen(QColor("#c0caf5"), 3, Qt.SolidLine, Qt.RoundCap))
+            c = self.cross(i).center()
+            q.drawLine(c + QPointF(-9, -9), c + QPointF(9, 9))
+            q.drawLine(c + QPointF(-9, 9), c + QPointF(9, -9))
+            box = QRectF(r.x() + 12, r.y() + 62, r.width() - 24, (r.width() - 24) * 9 / 16)
+            if a["shot"] and not a["shot"].isNull():
+                q.drawPixmap(box, a["shot"], QRectF(a["shot"].rect()))
+            else:
+                q.fillRect(box, QColor("#24283b"))
+                big = a["big"]
+                q.drawPixmap(QPointF(box.center().x() - big.width() / 2, box.center().y() - big.height() / 2), big)
+            self.words(q, 24, "#9ece6a" if a["mb"] < 400 else "#e0af68" if a["mb"] < 1000 else "#f7768e", QRectF(r.x() + 18, box.bottom() + 12, r.width() - 36, 40), Qt.AlignCenter,
+                       "Closing…" if a["key"] in self.going else f"{a['mb'] / 1024:.1f} GB" if a["mb"] >= 1000 else f"{a['mb']} MB")
+            self.words(q, 17, "#737aa2", QRectF(r.x() + 18, box.bottom() + 50, r.width() - 36, 30), Qt.AlignCenter, a["title"])
+        q.setOpacity(1)
+        q.setPen(Qt.NoPen)
+        q.setBrush(QColor("#3d59a1"))
+        q.drawRoundedRect(self.all_box(), 28, 28)
+        self.words(q, 23, "#ffffff", self.all_box(), Qt.AlignCenter, "Close all")
+
+
+class Chip(QPushButton):
+    def keyPressEvent(self, e):
+        e.ignore()
+
+
+class Details(QWidget):
+    """Battery, processor, memory and network in four cards. A tap goes back."""
+
+    def __init__(self, back):
+        super().__init__(objectName="page")
+        self.back, self.cards, self.buttons = back, {}, [self]
+        self.setFocusPolicy(Qt.StrongFocus)
+        g = QGridLayout(self)
+        g.setSpacing(12)
+        g.setContentsMargins(0, 0, 0, 0)
+        for i, (name, colour) in enumerate((("Battery", "#9ece6a"), ("Processor", "#7aa2f7"),
+                                            ("Network", "#7dcfff"), ("Memory", "#bb9af7"))):
+            f = QFrame(objectName="card")
+            box = QGridLayout(f)
+            box.setContentsMargins(22, 12, 22, 12)
+            box.setVerticalSpacing(2)
+            t = QLabel(name, objectName="title")
+            t.setStyleSheet(f"color: {colour};")
+            box.addWidget(t, 0, 0, 1, 2)
+            rows = []
+            for n in range(1, 7):
+                k, v = QLabel(objectName="key"), QLabel(objectName="value")
+                v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                box.addWidget(k, n, 0)
+                box.addWidget(v, n, 1)
+                rows.append((k, v))
+            box.setRowStretch(7, 1)
+            box.setColumnStretch(1, 1)
+            g.addWidget(f, i // 2, i % 2)
+            g.setRowStretch(i // 2, 1)
+            g.setColumnStretch(i % 2, 1)
+            self.cards[name] = (f, rows)
+
+    def go(self, dx, dy):
+        pass
+
+    def mark(self, name):
+        for n, (f, _) in self.cards.items():
+            f.setProperty("on", n == name)
+            f.style().unpolish(f)
+            f.style().polish(f)
+
+    def mouseReleaseEvent(self, e):
+        self.back()
+
+    def fill(self, name, data):
+        data = [(k, v) for k, v in data if v is not None]
+        for i, (k, v) in enumerate(self.cards[name][1]):
+            k.setText(data[i][0] if i < len(data) else "")
+            v.setText(data[i][1] if i < len(data) else "")
+
+
+class Tune(QWidget):
+    """Overclock by hand: five rows, left and right change the value, and it is used at once."""
+    ROWS = ("Processor", "Graphics", "Memory", "Cores", "Graphics voltage")
+
+    def __init__(self, apply):
+        super().__init__(objectName="page")
+        self.apply, self.row, self.buttons, self.at = apply, 0, [self], [0] * 5
+        self.steps = [[1581000], [537600000], [1331, 1600, 2133], [1, 2, 3, 4], [-40, -30, -20, -10, 0]]
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.wait = QTimer(self)
+        self.wait.setSingleShot(True)
+        self.wait.timeout.connect(lambda: self.apply(self.values()))
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        self.lines = []
+        for i, name in enumerate(self.ROWS):
+            f = QFrame(objectName="card")
+            h = QHBoxLayout(f)
+            h.setContentsMargins(22, 4, 14, 4)
+            k, val = QLabel(name, objectName="title"), QLabel(objectName="title")
+            val.setAlignment(Qt.AlignCenter)
+            val.setFixedWidth(300)
+            less, more = (QPushButton(t, objectName="kb") for t in ("\u2212", "+"))
+            h.addWidget(k, 1)
+            for w in (less, val, more):
+                h.addWidget(w)
+            for b, d in ((less, -1), (more, 1)):
+                b.setFixedSize(110, 62)
+                b.setFocusPolicy(Qt.NoFocus)
+                b.clicked.connect(lambda _, i=i, d=d: self.change(i, d))
+            v.addWidget(f, 1)
+            self.lines.append((f, val, less, more))
+        self.live = QLabel("", objectName="key")
+        self.live.setAlignment(Qt.AlignCenter)
+        v.addWidget(self.live)
+
+    def load(self):
+        def ask(what):
+            try:
+                return subprocess.run(["sudo", "-n", "/usr/local/sbin/switch-speed", what], capture_output=True, text=True, timeout=4).stdout
+            except (OSError, subprocess.SubprocessError):
+                return ""
+        two = [[int(x) for x in line.split()] for line in ask("steps").splitlines()]
+        if len(two) == 2 and all(two):
+            self.steps[:2] = two
+        try:
+            now = [int(x) for x in ask("tuned").split()]
+        except ValueError:
+            now = []
+        for i, x in enumerate(now[:5]):
+            self.at[i] = min(range(len(self.steps[i])), key=lambda n: abs(self.steps[i][n] - x))
+        self.show_values()
+
+    def values(self):
+        return [self.steps[i][n] for i, n in enumerate(self.at)]
+
+    def show_values(self):
+        c, g, m, n, v = self.values()
+        for i, text in enumerate((f"{c // 1000} MHz", f"{g // 1000000} MHz", f"{m} MHz", str(n), f"{v} mV" if v else "normal")):
+            f, val, less, more = self.lines[i]
+            val.setText(text)
+            less.setEnabled(self.at[i] > 0)
+            more.setEnabled(self.at[i] < len(self.steps[i]) - 1)
+            if f.property("on") != (i == self.row):
+                f.setProperty("on", i == self.row)
+                f.style().unpolish(f)
+                f.style().polish(f)
+
+    def change(self, i, d):
+        n = self.at[i] + d
+        self.row = i
+        if 0 <= n < len(self.steps[i]):
+            self.at[i] = n
+            self.wait.start(700)
+        self.show_values()
+
+    def go(self, dx, dy):
+        if dx:
+            self.change(self.row, dx)
+        else:
+            self.row = max(0, min(len(self.ROWS) - 1, self.row + dy))
+            self.show_values()
+
+
+class NetList(QListWidget):
+    """Nearby Wi-Fi networks, strongest first. Up and down choose, A or a tap connects, B goes back."""
+
+    def __init__(self, pick):
+        super().__init__()
+        self.pick, self.buttons = pick, [self]
+        self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        QScroller.grabGesture(self.viewport(), QScroller.LeftMouseButtonGesture)
+        self.itemClicked.connect(lambda i: self.pick(i.data(Qt.UserRole)))
+
+    def fill(self, nets, empty):
+        keep = self.currentItem().data(Qt.UserRole) if self.currentItem() else None
+        self.clear()
+        for ssid, signal, locked, used in nets:
+            i = QListWidgetItem(f"{ssid}    {signal}%" + ("" if locked else "    open") + ("    connected" if used else ""))
+            i.setData(Qt.UserRole, (ssid, locked))
+            self.addItem(i)
+            if keep and keep[0] == ssid:
+                self.setCurrentItem(i)
+        if not nets:
+            self.addItem(empty)
+        if self.currentRow() < 0:
+            self.setCurrentRow(0)
+
+    def go(self, dx, dy):
+        pass
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Up, Qt.Key_Down):
+            super().keyPressEvent(e)
+        elif e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if self.currentItem():
+                self.pick(self.currentItem().data(Qt.UserRole))
+        else:
+            e.ignore()
+
+
+class Typing(QWidget):
+    """A password line with its own keyboard, for touch and for the buttons."""
+    SETS = (("1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_.@"),
+            ("1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM_.@"),
+            ("!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?", "`~\u00a3\u20ac\u00a7\u00b0\u00b1\u00d7\u00f7\u00b7"))
+
+    def __init__(self, done, back):
+        super().__init__(objectName="page")
+        self.done, self.back, self.text, self.which = done, back, "", 0
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(10)
+        self.title, self.line = QLabel(objectName="title"), QLabel(objectName="typed")
+        for x in (self.title, self.line):
+            x.setTextFormat(Qt.PlainText)
+            v.addWidget(x)
+        self.rows = []
+        for r in range(4):
+            self.rows.append([self.key("", lambda _, r=r, c=c: self.add(self.SETS[self.which][r][c])) for c in range(10)])
+        self.rows.append([self.key("ABC", lambda: self.show_set(0 if self.which == 1 else 1)),
+                          self.key("#+=", lambda: self.show_set(0 if self.which == 2 else 2)),
+                          self.key("Space", lambda: self.add(" ")), self.key("Delete", self.rub),
+                          self.key("Back", self.back), self.key("Connect", lambda: self.done(self.text))])
+        for row in self.rows:
+            h = QHBoxLayout()
+            h.setSpacing(8)
+            for b in row:
+                h.addWidget(b, 1)
+            v.addLayout(h, 1)
+        self.buttons = [self.rows[1][0]]
+        self.show_set(0)
+
+    def key(self, text, fn):
+        b = Chip(text, objectName="kb")
+        b.setSizePolicy(b.sizePolicy().Expanding, b.sizePolicy().Expanding)
+        b.clicked.connect(fn)
+        return b
+
+    def show_set(self, n):
+        self.which = n
+        for row, chars in zip(self.rows, self.SETS[n]):
+            for b, ch in zip(row, chars):
+                b.setText("&&" if ch == "&" else ch)
+        self.rows[4][0].setText("abc" if n == 1 else "ABC")
+        self.rows[4][1].setText("abc" if n == 2 else "#+=")
+
+    def ask(self, ssid):
+        self.text = ""
+        self.title.setText("Password for " + ssid)
+        self.show_set(0)
+        self.add("")
+
+    def add(self, ch):
+        self.text += ch
+        self.line.setText(self.text + "_")
+
+    def rub(self):
+        self.text = self.text[:-1]
+        self.add("")
+
+    def go(self, dx, dy):
+        r, c = next(((r, c) for r, row in enumerate(self.rows) for c, b in enumerate(row) if b.hasFocus()), (1, 0))
+        if dx:
+            c = max(0, min(len(self.rows[r]) - 1, c + dx))
+        elif 0 <= r + dy < len(self.rows):
+            n = len(self.rows[r + dy])
+            c = min(n - 1, int((c + 0.5) * n / len(self.rows[r])))
+            r += dy
+        self.rows[r][c].setFocus()
+
+
+class Home(QWidget):
+    def __init__(self):
+        super().__init__(objectName="root")
+        self.setWindowTitle("Home")
+        self.setStyleSheet(CSS)
+        self.full = os.environ.get("KDE_FULL_SESSION") == "true" and "--shot" not in sys.argv
+        self.clock, self.stats = QLabel(objectName="clock"), Stats()
+        self.chips = []
+        for name, colour in (("Processor", "#7aa2f7"), ("Processor", "#2ac3de"), ("Memory", "#bb9af7"), ("Network", "#7dcfff"), ("Battery", "#9ece6a"), ("Processor", "#e0af68")):
+            c = Chip()
+            c.setStyleSheet(f"QPushButton {{ color: {colour}; }} QPushButton:focus {{ color: #1a1b26; }}")
+            c.clicked.connect(lambda _, n=name: self.show_details(n))
+            self.chips.append(c)
+        self.wifi = QProcess(self)
+        self.wifi.finished.connect(self.wifi_name)
+        self.beat = 0
+        self.hint = QLabel("A  Open     B  Back     Home  Return", objectName="hint")
+        self.note = QLabel("", objectName="note")
+        self.note.hide()
+        self.light, self.sound, self.osd, self.last = Light(), Volume(), Osd(), None
+        self.edge, self.shelf = Edge(self), Shelf(self)
+        self.edge.swiped.connect(self.shelf.come)
+        self.windows, self.seen, self.wait_for, self.until, self.owned = Windows(), set(), "", 0, {}
+        self.home_key = self.listen = None
+        self.came = 0
+        self.guard = QTimer(self)
+        self.guard.timeout.connect(self.stay)
+        self.hear_home()
+        QTimer.singleShot(0, lambda: self.windows.keep(int(self.winId())))
+        self.watch = QTimer(self)
+        self.watch.timeout.connect(self.look)
+        self.main = Page([
+            ("Steam", ["steam", os.path.join(HOME, ".local/share/Steam/public/steam_tray_48.tga"), "applications-games"], self.steam),
+            ("YouTube", ["im-youtube", "applications-multimedia"], self.youtube),
+            ("Web", ["falkon", "internet-web-browser"], lambda: self.open("Web", "/usr/local/bin/switch-web")),
+            ("Chromium", ["chromium-browser", "chromium", "internet-web-browser"], lambda: self.open("Chromium", "chromium-browser")),
+            ("Files", ["system-file-manager", "folder"], lambda: self.open("Files", "dolphin")),
+            ("Get apps", ["plasmadiscover", "system-software-install"], lambda: self.open("Get apps", "plasma-discover")),
+            ("Speed", ["speedometer", "preferences-system-performance", "cpu"], lambda: self.speed_page(self.speeds)),
+            ("Overclock", ["temperature-warm", "cpu"], lambda: self.speed_page(self.clocking)),
+            *([("Light mode" if self.full else "Full desktop", ["user-desktop"], self.desktop)]
+              if self.full or os.path.exists("/etc/switch-light/desktop-on") else []),
+            ("Wi-Fi", ["network-wireless", "preferences-system-network"], self.wifi_page),
+            ("Sound", ["audio-volume-high"], self.sound_page),
+            ("More", ["application-menu", "view-more-symbolic", "system-shutdown"], lambda: self.show_page(self.power)),
+        ])
+        self.power = Page([
+            ("Sleep", ["system-suspend"], lambda: (self.show_page(self.main), run("systemctl", "suspend"))),
+            ("Restart", ["system-reboot"], lambda: run("systemctl", "reboot")),
+            ("Turn off", ["system-shutdown"], lambda: run("systemctl", "poweroff")),
+            ("Background", ["preferences-desktop-wallpaper"], self.next_picture),
+            ("Keyboard", ["input-keyboard"], lambda: run("/usr/local/bin/switch-osk")),
+            ("Display", ["video-display"], lambda: self.open("Display", "kcmshell5", "kcm_kscreen")),
+            ("Settings", ["preferences-system"], lambda: self.open("Settings", "systemsettings")),
+            ("Back", ["go-previous"], lambda: self.show_page(self.main)),
+        ], cols=3)
+        pick = lambda m: lambda: self.set_speed(m)
+        self.speeds = Page([
+            ("ultra", ["battery-full", "battery"], pick("ultra")), ("normal", ["speedometer"], pick("normal")),
+            ("fast", ["media-seek-forward", "speedometer"], pick("fast")), ("Back", ["go-previous"], lambda: self.show_page(self.main)),
+        ], cols=2)
+        self.clocking = Page([
+            ("normal", ["process-stop"], pick("normal")), ("oc-cpu", ["cpu"], pick("oc-cpu")),
+            ("oc-gpu", ["video-display"], pick("oc-gpu")), ("oc-all", ["temperature-warm"], pick("oc-all")),
+            ("custom", ["configure", "preferences-system"], self.tune_page),
+            ("Back", ["go-previous"], lambda: self.show_page(self.main)),
+        ], cols=3)
+        self.sounds = Page([
+            ("loud", ["audio-volume-high"], self.next_loud),
+            ("Devices", ["audio-card", "preferences-desktop-sound"], lambda: self.open("Devices", "kcmshell5", "kcm_pulseaudio")),
+            ("Back", ["go-previous"], lambda: self.show_page(self.main)),
+        ], cols=3)
+        self.sheets, self.added, self.games, self.seen_apps = [self.main], [], set(), None
+        self.dots, self.finger, self.swiped = QLabel("", objectName="hint"), None, False
+        for p in (self.main, self.power, self.speeds, self.clocking, self.sounds):
+            self.feel(p)
+        self.picture, self.before = QPixmap(), None
+        self.fade = QVariantAnimation(self)
+        self.fade.setDuration(450)
+        self.fade.setStartValue(0.0)
+        self.fade.setEndValue(1.0)
+        self.fade.valueChanged.connect(lambda _: self.update())
+        self.fade.finished.connect(self.faded)
+        self.slide = QVariantAnimation(self)
+        self.slide.setDuration(190)
+        self.slide.setEasingCurve(QEasingCurve.OutCubic)
+        self.slide.valueChanged.connect(lambda p: self.stack.currentWidget().move(p))
+        try:
+            self.choice = open(CHOICE).read().strip()
+        except OSError:
+            self.choice = ""
+        self.load_picture()
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.main)
+        self.stack.addWidget(self.power)
+        self.stack.addWidget(self.speeds)
+        self.stack.addWidget(self.clocking)
+        self.stack.addWidget(self.sounds)
+        self.tuning = Tune(lambda v: self.set_speed("custom", *map(str, v)))
+        self.stack.addWidget(self.tuning)
+        self.recent, self.shots, self.names, self.used = Recent(self), {}, {}, {}
+        self.stack.addWidget(self.recent)
+        self.counting = QTimer(self)
+        self.counting.timeout.connect(self.count_apps)
+        self.details = Details(lambda: self.show_page(self.main))
+        self.stack.addWidget(self.details)
+        self.nets, self.typing = NetList(self.wifi_pick), Typing(self.wifi_join, lambda: self.show_page(self.nets))
+        self.stack.addWidget(self.nets)
+        self.stack.addWidget(self.typing)
+        self.stack.setMinimumHeight(1)          # no page may push the screen past its own height
+        self.target, self.scan, self.joining = None, QProcess(self), QProcess(self)
+        self.scan.finished.connect(self.wifi_list)
+        self.joining.finished.connect(self.wifi_joined)
+        bar, foot = QFrame(objectName="bar"), QFrame(objectName="foot")
+        top = QHBoxLayout(bar)
+        top.setContentsMargins(0, 2, 0, 2)
+        top.addWidget(self.clock)
+        top.addStretch(1)
+        for c in self.chips:
+            top.addWidget(c)
+        top.addSpacing(8)
+        low = QHBoxLayout(foot)
+        low.setContentsMargins(0, 0, 0, 0)
+        low.addWidget(self.hint)
+        low.addWidget(self.note)
+        low.addStretch(1)
+        low.addWidget(self.dots)
+        low.addStretch(1)
+        self.cards = Cards(self.show_recent)
+        low.addWidget(self.cards)
+        low.addWidget(self.sound)
+        low.addWidget(self.light)
+        for w in (self.sound, self.light):          # an open slider needs the room of the hints
+            w.opened.connect(lambda _: self.hint.setVisible(not (self.sound.open or self.light.open)))
+        v = QVBoxLayout(self)
+        v.setContentsMargins(20, 14, 20, 14)
+        v.setSpacing(14)
+        v.addWidget(bar)
+        v.addWidget(self.stack, 1)
+        v.addWidget(foot)
+        self.fast = speed()
+        self.speed_label()
+        self.tick()
+        t = QTimer(self)
+        t.timeout.connect(lambda: self.tick(False))
+        t.start(3000)
+        self.main.buttons[0].setFocus()
+
+    # -- the loud mode of the built-in speaker
+    def sound_page(self):
+        self.loud_name()
+        self.show_page(self.sounds)
+
+    def loud_name(self):
+        loud = subprocess.run(["systemctl", "--user", "is-active", "-q", "switch-loud"]).returncode == 0
+        self.sounds.named["loud"].setText("Loud: on" if loud else "Loud: off")
+        return loud
+
+    def next_loud(self):
+        on = self.loud_name()
+        subprocess.run(["systemctl", "--user", "disable" if on else "enable", "--now", "-q", "switch-loud"], stderr=subprocess.DEVNULL)
+        self.loud_name()
+        self.say("Normal sound" if on else "Louder speaker. With headphones the sound stays normal")
+
+    # -- background
+    def load_picture(self):
+        names = pictures()
+        if names and self.choice not in names:
+            self.choice = names[0]
+        old, self.picture = self.picture, QPixmap(os.path.join(PICTURES, self.choice)) if names else QPixmap()
+        if not self.picture.isNull():
+            if self.picture.width() != 1280 or self.picture.height() != 720:
+                self.picture = self.picture.scaled(1280, 720, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            q = QPainter(self.picture)
+            q.fillRect(self.picture.rect(), QColor(6, 7, 16, 78))   # a little darker, so icons stand out
+            q.end()
+        if self.isVisible() and not old.isNull():
+            self.before = old
+            self.fade.stop()
+            self.fade.start()
+        self.update()
+
+    def faded(self):
+        self.before = None
+        self.update()
+
+    def next_picture(self):
+        names = pictures()
+        if not names:
+            return self.say("No backgrounds found")
+        self.choice = names[(names.index(self.choice) + 1) % len(names)] if self.choice in names else names[0]
+        self.load_picture()
+        try:
+            os.makedirs(os.path.dirname(CHOICE), exist_ok=True)
+            with open(CHOICE, "w") as f:
+                f.write(self.choice)
+        except OSError:
+            pass
+        if self.full:
+            run("plasma-apply-wallpaperimage", os.path.join(PICTURES, self.choice))
+
+    def paintEvent(self, e):
+        q = QPainter(self)
+        if self.picture.isNull():
+            q.fillRect(self.rect(), QColor("#1a1b26"))
+        else:
+            if self.before is not None:
+                q.drawPixmap(self.rect(), self.before)
+                q.setOpacity(float(self.fade.currentValue() or 0))
+            q.drawPixmap(self.rect(), self.picture)
+
+    # -- actions
+    def say(self, text, ms=6000):
+        self.note.setText(text)
+        self.note.show()
+        self.hint.hide()
+        QTimer.singleShot(ms, lambda: self.note.text() == text and self.quiet())
+
+    def quiet(self):
+        self.note.hide()
+        self.hint.show()
+
+    def open(self, name, *cmd):
+        """Starts an app, or brings it back when it is already open. A second tap never starts it twice."""
+        self.guard.stop()
+        now = self.windows.all()
+        mine = [w for w in self.owned.get(name, []) if w in now]
+        if mine:
+            return self.to_front(name, mine[-1])
+        if name == self.wait_for and time.time() < self.until - 65:
+            return self.say(f"{name} is still opening…")
+        new = run(*cmd)
+        if not new:
+            return self.say(f"{name} is not installed")
+        if new is not True:
+            self.names[new] = name          # everything it starts belongs to this number
+        self.say(f"Opening {name}…" + (" this can take a minute" if name == "Steam" or name in self.games else ""), 20000)
+        self.seen, self.wait_for, self.until, self.owned[name] = set(now), name, time.time() + 90, []
+        self.watch.start(300)
+
+    def to_front(self, name, w):
+        self.quiet()
+        if name == "Steam" or name in self.games:
+            pad_as_keys(False)          # Steam and its games read the buttons themselves
+        self.used[w] = time.time()
+        self.windows.front(w)
+
+    def look(self):
+        """Waits for the windows of the app that was just opened and puts each in front once."""
+        for w in self.windows.all():
+            if w not in self.seen:
+                self.seen.add(w)
+                self.owned.setdefault(self.wait_for, []).append(w)
+                self.to_front(self.wait_for, w)
+        if time.time() > self.until:
+            self.watch.stop()
+            self.wait_for = ""
+
+    def hear_home(self):
+        """The Home button also works while a game has all the buttons: this screen listens to it directly."""
+        try:
+            self.home_key = os.open(pad_file() or "", os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            return
+        self.listen = QSocketNotifier(self.home_key, QSocketNotifier.Read, self)
+        self.listen.activated.connect(self.home_pressed)
+        if not self.full:               # the Capture button opens the recent apps; before, it switched the buttons off
+            try:
+                out = subprocess.run(["xinput", "list-props", PAD], capture_output=True, text=True, timeout=5).stdout
+                jobs = re.search(r"Button Mapping \(\d+\):\s*(.+)", out)[1].replace(" ", "").split(",")
+                jobs[4] = "0"
+                subprocess.run(["xinput", "set-prop", PAD, "Button Mapping", *jobs], timeout=5)
+            except (OSError, TypeError, IndexError, subprocess.SubprocessError):
+                pass
+
+    def home_pressed(self, *_):
+        try:
+            data = os.read(self.home_key, 24 * 64)
+        except BlockingIOError:
+            return
+        except OSError:                 # gone after sleep: look for it again
+            self.listen.setEnabled(False)
+            os.close(self.home_key)
+            QTimer.singleShot(2000, self.hear_home)
+            return
+        for i in range(0, len(data) - 23, 24):
+            kind, code, value = struct.unpack_from("HHi", data, i + 16)
+            if (kind, code, value) == (1, 0x13c, 1) and not self.isActiveWindow():
+                self.come_back()
+            elif (kind, code, value) == (1, 0x135, 1):          # the square Capture button
+                self.show_recent()
+
+    # -- recent apps
+    def take_picture(self):
+        """A small picture of the app in front, for its card."""
+        w = self.windows.active()
+        if w and not self.isActiveWindow() and w in self.windows.all():
+            shot = QApplication.primaryScreen().grabWindow(0)
+            self.used[w] = time.time()
+            self.shots[w] = shot.scaled(480, 270, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+
+    def show_recent(self, *_):
+        if self.isActiveWindow() and self.stack.currentWidget() is self.recent:
+            return self.show_page(self.main)
+        if not self.isActiveWindow():
+            self.come_back()
+        self.count_apps()
+        self.recent.at, self.recent.pos = 0, 0.0
+        self.show_page(self.recent)
+        self.counting.start(1000)
+
+    def count_apps(self):
+        """Every open app once, with the memory of all its parts. The last used one comes first."""
+        if self.stack.currentWidget() is not self.recent and self.counting.isActive():
+            return self.counting.stop()
+        CHILDREN[:] = [c for c in CHILDREN if c.poll() is None]
+        every, mine, found = processes(), os.getsid(0), {}
+        windows = self.windows.all()
+        shared = {v[0] for v in every.values() if v[1] in ("dbus-daemon", "openbox", "onboard", "systemd", "switch-session")}
+        for w in sorted(windows, key=lambda w: -self.used.get(w, 0)):
+            p = self.windows.pid(w)
+            sid = every[p][0] if p in every else None
+            if sid is None:
+                continue
+            own = sid not in self.names and (sid == mine or sid in shared)
+            key = p if own else sid          # started by the system: only that program itself, never its neighbours
+            a = found.setdefault(key, {"key": key, "windows": [], "own": own, "title": self.windows.title(w), "kind": self.windows.name(w).split("\0")[0]})
+            a["windows"].append(w)
+        for sid, name in list(self.names.items()):       # still in memory without a window, such as Steam
+            if sid in found:
+                continue
+            if any(v[0] == sid for v in every.values()):
+                found[sid] = {"key": sid, "windows": [], "own": False, "title": "in the background", "kind": ""}
+            else:
+                del self.names[sid]
+        apps = []
+        for key, a in found.items():
+            a["mb"] = round(sum(v[2] for p, v in every.items() if (p == key if a["own"] else v[0] == key)) / 1024)
+            a["name"] = self.names.get(key) or self.known_name(a["kind"]) or a["title"]
+            a["shot"] = next((self.shots[w] for w in a["windows"] if w in self.shots), None)
+            a["icon"], a["big"] = self.app_art(a["name"], a["kind"])
+            a["sids"] = set() if a["own"] else {key}
+            same = next((b for b in apps if b["name"] == a["name"] and not b["own"] and not a["own"]), None)
+            if same:                        # one app in several parts, such as Steam: one card
+                same["windows"] += a["windows"]
+                same["mb"] += a["mb"]
+                same["sids"] |= a["sids"]
+                same["key"] = min(same["sids"])
+                same["shot"] = same["shot"] or a["shot"]
+            else:
+                apps.append(a)
+        self.shots = {w: s for w, s in self.shots.items() if w in windows}
+        total, left = (int(re.search(rf"{k}:\s+(\d+)", open("/proc/meminfo").read())[1]) / 1048576 for k in ("MemTotal", "MemAvailable"))
+        self.recent.load(apps, f"{total - left:.1f} of {total:.1f} GB in use" + ("" if not apps else f"   ·   {len(apps)} open"))
+
+    def known_name(self, kind):
+        return next((n for k, n in (("steam", "Steam"), ("switch-tube", "YouTube"), ("falkon", "Web"), ("chrom", "Chromium"), ("dolphin", "Files"), ("discover", "Get apps"),
+                                    ("moonlight", "Moonlight"), ("konsole", "Terminal"), ("systemsettings", "Settings"), ("kcm_pulse", "Sound")) if k in kind), "")
+
+    def app_art(self, name, kind):
+        b = next((p.named[name] for p in self.sheets + [self.power] if name in p.named), None)
+        if b:
+            return b.art.scaled(40, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation), b.art
+        i = Page.icon([kind, "applications-other"])
+        return i.pixmap(40, 40), i.pixmap(96, 96)
+
+    def back_to(self, a):
+        if a["windows"]:
+            self.to_front(a["name"], a["windows"][0])
+        else:                               # it only waits in the background: open it again
+            b = next((p.named[a["name"]] for p in self.sheets if a["name"] in p.named), None)
+            self.show_page(self.main)
+            if b:
+                b.click()
+
+    def close_app(self, a):
+        """First asks nicely, so the app can save. What is still there after a few seconds is ended."""
+        if a["name"] == "Steam" and os.path.exists(STEAM):
+            run(os.path.join(HOME, ".local/share/Steam/steamrtarm64/steam"), "-shutdown")
+        for w in a["windows"]:
+            self.windows.close(w)
+        wait = 12000 if a["name"] == "Steam" else 4000
+        QTimer.singleShot(wait, lambda: self.end_app(a, signal.SIGTERM))
+        QTimer.singleShot(wait + 4000, lambda: self.end_app(a, signal.SIGKILL))
+
+    def end_app(self, a, how):
+        if a["own"]:
+            return                          # not started from here: only asked to close
+        if a.get("asks"):
+            return
+        every = processes()
+        asks = [w for w in self.windows.all() if w not in a["windows"] and every.get(self.windows.pid(w), (0,))[0] in a["sids"]]
+        if asks and how == signal.SIGTERM and a["name"] != "Steam":      # a new window, such as "save first?": show it, end nothing
+            a["asks"] = True
+            self.recent.going.pop(a["key"], None)
+            return self.to_front(a["name"], asks[0])
+        for p, v in processes().items():
+            if v[0] in a["sids"] and p != os.getpid():
+                try:
+                    os.kill(p, how)
+                except OSError:
+                    pass
+
+    def close_all(self):
+        for i in range(len(self.recent.apps)):
+            self.recent.close(i)
+        if not self.full:                   # helpers that desktop apps leave behind; they come back by themselves when needed
+            QTimer.singleShot(5000, lambda: [os.kill(p, signal.SIGTERM) for p, v in processes().items() if v[1].startswith(LEFTOVERS)])
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.ActivationChange and hasattr(self, "shelf"):
+            if self.isActiveWindow():
+                self.shelf.gone()
+            self.edge.set(self.away())
+        if e.type() == QEvent.ActivationChange and self.isActiveWindow():
+            pad_as_keys(True)           # the buttons work here whenever this screen is in front
+        super().changeEvent(e)
+
+    def steam(self):
+        if os.path.exists(STEAM):
+            self.open("Steam", STEAM)
+        else:
+            self.open("Steam setup", "konsole", "--fullscreen", "-e", "/usr/local/bin/switch-steam-setup")
+            QTimer.singleShot(4000, lambda: run("/usr/local/bin/switch-osk", "show"))
+
+    def youtube(self):
+        self.open("YouTube", "/usr/local/bin/switch-tube")
+
+    def speed_page(self, page):
+        self.speed_label()
+        self.show_page(page)
+
+    def tune_page(self):
+        self.tuning.load()
+        self.show_page(self.tuning)
+        self.readings()
+
+    def set_speed(self, want, *values):
+        try:
+            subprocess.run(["sudo", "-n", "/usr/local/sbin/switch-speed", want, *values], timeout=8,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        self.speed_label()
+        self.say("Could not change the speed" if self.fast != want else
+                 {"ultra": "Ultra saver: dimmer, slower, Bluetooth off", "normal": "Normal speed",
+                  "fast": "Fast: more speed, more heat, shorter battery", "custom": "Set. It turns off by itself if it gets too hot"}.get(want, "Overclock on. It turns off by itself if it gets too hot"))
+
+    def speed_label(self):
+        self.fast, cpu, gpu, *_ = speed_info()
+        on = lambda m, text: text + ("  \u2713" if self.fast == m else "")
+        self.main.named["Speed"].setText("Speed: " + (MODES[self.fast] if self.fast in ("ultra", "normal", "fast") else "own"))
+        self.main.named["Overclock"].setText("Overclock: " + {"custom": "tuned"}.get(self.fast, "on" if self.fast.startswith("oc") else "off"))
+        for m, text in (("ultra", "Ultra saver"), ("normal", "Normal"), ("fast", "Fast")):
+            self.speeds.named[m].setText(on(m, text))
+        c, g = min(cpu, 2295), min(gpu, 1075)
+        off = self.clocking.named["normal"]
+        off.setText("Off" + ("" if self.fast.startswith("oc") or self.fast == "custom" else "  \u2713"))
+        self.clocking.named["oc-cpu"].setText(on("oc-cpu", f"Processor {c}"))
+        self.clocking.named["oc-gpu"].setText(on("oc-gpu", f"Graphics {g}"))
+        self.clocking.named["oc-all"].setText(on("oc-all", "Both"))
+        self.clocking.named["custom"].setText(on("custom", "Fine tune"))
+
+    def speed_note(self):
+        """The heat guard may have turned the overclock off."""
+        if (self.fast.startswith("oc") or self.fast == "custom") and speed() != self.fast:
+            out = subprocess.run(["sudo", "-n", "/usr/local/sbin/switch-speed", "note"], capture_output=True, text=True).stdout.strip()
+            self.speed_label()
+            self.say(out or "Overclock is off", 15000)
+
+    def desktop(self):
+        """Full KDE desktop from light mode; back to light mode from the desktop."""
+        if not self.full:
+            os.makedirs(os.path.join(HOME, ".config"), exist_ok=True)
+            open(os.path.join(HOME, ".config/switch-full-desktop"), "w").close()
+            run("openbox", "--exit")
+        else:
+            QDBusInterface("org.kde.Shutdown", "/Shutdown", "org.kde.Shutdown").call("logout")
+
+    # -- more pages: they fill by themselves with the apps and games that are added later
+    def find_apps(self):
+        try:
+            mark = [os.stat(d).st_mtime for d in app_places() + steam_places() if os.path.isdir(d)]
+        except OSError:
+            return
+        if mark == self.seen_apps:
+            return
+        self.seen_apps, apps = mark, new_apps()
+        if apps == self.added:
+            return
+        self.added, self.games = apps, {a[0] for a in apps if a[3]}
+        at, size = self.sheets.index(self.stack.currentWidget()) if self.stack.currentWidget() in self.sheets else None, COLS * 3
+        for p in self.sheets[1:]:
+            self.stack.removeWidget(p)
+            p.deleteLater()
+        del self.sheets[1:]
+        for i in range(0, len(apps), size):
+            p = Page([(n, icons, lambda _=False, n=n, cmd=cmd: self.open(n, *cmd)) for n, icons, cmd, _ in apps[i:i + size]], rows=3)
+            self.feel(p)
+            self.stack.addWidget(p)
+            self.sheets.append(p)
+        if at:
+            self.flip(min(at, len(self.sheets) - 1), 0)
+        self.show_dots()
+
+    def show_dots(self):
+        here = self.stack.currentWidget()
+        self.hint.setText("A  Open     ▲  Close     ▼  Close all     B  Back" if here is self.recent else "A  Open     B  Back     Home  Return")
+        row = self.sheets + [self.power]
+        self.dots.setText("  ".join("●" if p is here else "○" for p in row) if here in row else "")
+
+    def flip(self, to, row=0):
+        """Goes to page number `to` and keeps the line the glow was on."""
+        now = self.sheets.index(self.stack.currentWidget()) if self.stack.currentWidget() in self.sheets else to
+        if not 0 <= to < len(self.sheets):
+            return
+        page, left = self.sheets[to], to >= now
+        self.show_page(page, 300 if to > now else -300 if to < now else 0)
+        last = (len(page.buttons) - 1) // page.cols
+        page.buttons[min(len(page.buttons) - 1, min(row, last) * page.cols + (0 if left else page.cols - 1))].setFocus()
+
+    def feel(self, page):
+        for w in [page] + page.buttons:
+            w.installEventFilter(self)
+
+    def beside(self, by):
+        """The page left (-1) or right (1) of this one. More is the last page; from the pages inside it, back leads to the first."""
+        here, row = self.stack.currentWidget(), self.sheets + [self.power]
+        if here not in row:
+            return self.main if by < 0 else None
+        i = row.index(here) + by
+        return row[i] if 0 <= i < len(row) else None
+
+    def eventFilter(self, b, e):
+        """The page follows a finger that slides sideways, and turns when it is let go. That opens nothing."""
+        t = e.type()
+        if t == QEvent.MouseButtonPress:
+            self.finger, self.swiped = e.globalPos(), False
+            self.slide.stop()
+            self.stack.currentWidget().move(0, 0)
+        elif t == QEvent.MouseMove and self.finger:
+            x = e.globalPos().x() - self.finger.x()
+            if not self.swiped and abs(x) > 24 and abs(x) > abs(e.globalPos().y() - self.finger.y()):
+                self.swiped = True
+                if isinstance(b, QToolButton):
+                    b.setDown(False)
+            if self.swiped:
+                self.stack.currentWidget().move(x if self.beside(-1 if x > 0 else 1) else x // 4, 0)
+            return self.swiped
+        elif t == QEvent.MouseButtonRelease:
+            at, self.finger = self.finger, None
+            if self.swiped and at:
+                self.swiped = False
+                if isinstance(b, QToolButton):
+                    b.setDown(False)
+                x = e.globalPos().x() - at.x()
+                to = self.beside(-1 if x > 0 else 1) if abs(x) > 70 else None
+                if to:
+                    self.show_page(to, 420 if x < 0 else -420)
+                else:
+                    self.slide.setStartValue(self.stack.currentWidget().pos())
+                    self.slide.setEndValue(QPoint(0, 0))
+                    self.slide.start()
+                return True
+        return super().eventFilter(b, e)
+
+    def show_page(self, page, come=None):
+        new = self.stack.currentWidget() is not page
+        self.slide.stop()
+        self.stack.currentWidget().move(0, 0)
+        self.stack.setCurrentWidget(page)
+        if page is self.recent:
+            page.setFocus()
+        else:
+            page.buttons[-1 if page is self.power else 0].setFocus()
+        if new and self.isVisible() and "--shot" not in sys.argv:
+            self.slide.setStartValue(QPoint(come if come is not None else -90 if page is self.main else 90, 0))
+            self.slide.setEndValue(QPoint(0, 0))
+            self.slide.start()
+        self.show_dots()
+
+    # -- Wi-Fi: networks are saved for the whole console, so they work in both modes and after a restart
+    def wifi_page(self):
+        self.nets.fill([], "Looking for networks\u2026")
+        self.show_page(self.nets)
+        self.wifi_scan()
+
+    def wifi_scan(self):
+        if self.scan.state() == QProcess.NotRunning:
+            self.scan.start("nmcli", ["-t", "-f", "IN-USE,SIGNAL,SECURITY,SSID", "device", "wifi", "list", "--rescan", "auto"])
+
+    def wifi_list(self, *_):
+        best = {}
+        for x in bytes(self.scan.readAllStandardOutput()).decode("utf-8", "replace").splitlines():
+            p = x.replace("\\\\", "\0").replace("\\:", "\1").split(":", 3)
+            if len(p) == 4 and p[3] and p[1].isdigit():
+                ssid = p[3].replace("\1", ":").replace("\0", "\\")
+                new = (ssid, int(p[1]), p[2] not in ("", "--"), p[0] == "*")
+                if ssid not in best or (new[3], new[1]) > (best[ssid][3], best[ssid][1]):
+                    best[ssid] = new
+        self.nets.fill(sorted(best.values(), key=lambda n: (not n[3], -n[1])), "No networks found yet\u2026")
+        if self.stack.currentWidget() is self.nets:
+            QTimer.singleShot(8000, lambda: self.stack.currentWidget() is self.nets and self.wifi_scan())
+
+    def wifi_pick(self, net):
+        if not net or self.joining.state() != QProcess.NotRunning:
+            return
+        self.target = net
+        self.wifi_run("")
+
+    def wifi_join(self, password):
+        if self.joining.state() == QProcess.NotRunning:
+            if len(password) < 8:
+                return self.say("A Wi-Fi password has at least 8 characters")
+            self.wifi_run(password)
+
+    def wifi_run(self, password):
+        self.say(f"Connecting to {self.target[0]}\u2026", 60000)
+        self.joining.start("/usr/local/bin/switch-wifi", [self.target[0], "locked" if self.target[1] else "open"])
+        self.joining.write((password + "\n").encode())
+        self.joining.closeWriteChannel()
+        self.tried = bool(password)
+
+    def wifi_joined(self, code, *_):
+        if code == 0:
+            self.say(f"Connected to {self.target[0]}")
+            self.beat = 0
+            self.tick()
+            return self.show_page(self.main)
+        if code == 2 or (code == 3 and not self.tried):
+            self.quiet()
+            self.typing.ask(self.target[0])
+            return self.show_page(self.typing)
+        self.say("That password did not work, please check it" if code == 3 else "Could not connect, please try again", 9000)
+
+    def show_details(self, name):
+        self.details.mark(name)
+        self.readings()
+        self.show_page(self.details)
+
+    def wifi_name(self, *_):
+        out = bytes(self.wifi.readAllStandardOutput()).decode("utf-8", "replace")
+        self.stats.ssid = next((x[4:].replace("\\:", ":") for x in out.splitlines() if x.startswith("yes:")), "")
+
+    def readings(self):
+        s, d, m = self.stats, self.stats.battery(), self.stats.memory()
+        temp, (cpu, gpu), deg = s.temperature(), s.clocks(), "\u00b0"
+        self.chips[0].setText(f"CPU {s.cpu}%" + (f" {temp}{deg}" if temp is not None else ""))
+        load, warm = read(s.gpu_load, int), read(s.gpu_heat, int) if s.gpu_heat else None
+        self.chips[1].setText("" if load is None else f"GPU {load // 10}%" + (f" {warm // 1000}{deg}" if warm else ""))
+        self.chips[1].setVisible(load is not None)
+        fan = read(s.fan, int)
+        self.chips[5].setText(f"FAN {fan}" if fan is not None else "")
+        self.chips[5].setVisible(fan is not None)
+        self.chips[2].setText(f"RAM {size(m['used'])}" if m else "RAM ?")
+        name = s.ssid if len(s.ssid) < 11 else s.ssid[:9] + "\u2026"
+        self.chips[3].setText(f"{name or 'No Wi-Fi'} \u2193{rate(s.down)} \u2191{rate(s.up)}")
+        level, charging = d["level"], d["state"] == "Charging"
+        self.chips[4].setText(f"BAT {level}%" + ("+" if charging else "") if level is not None else "BAT ?")
+        low = level is not None and level <= 15 and not charging
+        for c in self.chips:
+            c.updateGeometry()
+        self.chips[4].setStyleSheet("QPushButton { color: %s; } QPushButton:focus { color: #1a1b26; }" % ("#f7768e" if low else "#9ece6a"))
+        w, left = d["watts"], d["minutes"]
+        time_left = f"{int(left) // 60} h {int(left) % 60:02d} min" if left is not None and left < 6000 else None
+        if self.stack.currentWidget() is self.tuning:
+            self.tuning.live.setText(f"Now: processor {cpu or '?'} MHz, graphics {gpu or '?'} MHz, {temp}{deg}C" +
+                                     (f", battery {'+' if charging else '-'}{w:.1f} W" if w is not None else "") + "     B  Back")
+        self.details.fill("Battery", [
+            ("Level", f"{level}%" if level is not None else None),
+            ("Charging at" if charging else "Using", f"{w:.1f} W" if w is not None and d["state"] in ("Charging", "Discharging") else d["state"] or None),
+            ("Full in about" if charging else "Time left", time_left),
+            ("Health", f"{d['health']}% ({d['full']:.0f} of {d['design']:.0f} mAh)" if d["health"] else None),
+            ("Voltage", f"{d['volts']:.2f} V" if d["volts"] else None),
+            ("Temperature", f"{d['temp']:.0f}{deg}C" if d["temp"] is not None else None)])
+        self.details.fill("Processor", [
+            ("In use", f"{s.cpu}%"), ("Speed", f"{cpu} MHz" if cpu else None), ("Graphics", f"{gpu} MHz" if gpu else None),
+            ("Temperature", f"{temp}{deg}C" if temp is not None else None), ("Fan", f"{fan} turns a minute" if fan else "standing still" if fan == 0 else None),
+            ("Speed setting", MODES[self.fast])])
+        self.details.fill("Network", [
+            ("Wi-Fi", s.ssid or "Not connected"), ("Signal", self.signal()),
+            ("Download", rate(s.down) + "/s"), ("Upload", rate(s.up) + "/s")])
+        if m:
+            self.details.fill("Memory", [
+                ("In use", f"{size(m['used'])} of {size(m['total'])}"), ("Free for games", size(m["free"])),
+                ("Swapped out", size(m["swap"]))])
+
+    @staticmethod
+    def signal():
+        try:
+            dbm = float(open("/proc/net/wireless").readlines()[2].split()[3])
+        except (OSError, ValueError, IndexError):
+            return None
+        word = "strong" if dbm > -60 else "good" if dbm > -70 else "weak"
+        return f"{word} ({dbm:.0f} dBm)"
+
+    def tick(self, force=True):
+        """Reads nothing while a game or another app is in front."""
+        if not force and not self.isActiveWindow():
+            return
+        self.clock.setText(time.strftime("%H:%M"))
+        self.stats.update()
+        if (self.beat % 10 == 0 or not self.stats.ssid) and self.wifi.state() == QProcess.NotRunning and shutil.which("nmcli"):
+            self.wifi.start("nmcli", ["-t", "-f", "ACTIVE,SSID", "device", "wifi", "list", "--rescan", "no"])
+        if self.beat % 3 == 0:
+            self.speed_note()
+            self.find_apps()
+        self.beat += 1
+        self.light.follow()
+        if self.beat % 3 == 0:
+            self.sound.follow()
+        if self.beat % 20 == 0:
+            steam_leftovers()
+        self.readings()
+        if self.layout():
+            self.layout().activate()        # make room at once when a number gets longer
+
+    def away(self):
+        """Another app is in front."""
+        return not self.full and not self.isActiveWindow() and bool(self.windows.all())
+
+    def come_back(self):
+        """To the front at once. Everything that takes time comes after the screen is drawn."""
+        if self.isActiveWindow() and time.time() - self.came < 1.5:      # the same press, heard a second time
+            return
+        self.came = time.time()
+        self.take_picture()
+        self.watch.stop()               # going home wins over an app that is still opening
+        self.wait_for = ""
+        if not self.isFullScreen():
+            self.showFullScreen()
+        self.raise_()
+        self.activateWindow()
+        run("xinput", "enable", PAD)
+        QTimer.singleShot(250, self.settle)
+        self.guard.start(12)
+
+    def stay(self):
+        """Steam hears the Home button too and throws its own window in front: this screen stays on top."""
+        if time.time() - self.came > 2:
+            return self.guard.stop()
+        w = self.windows.active()
+        if w and w != int(self.winId()) and "steam" in self.windows.name(w):
+            self.windows.front(int(self.winId()))
+
+    def settle(self):
+        if not self.isActiveWindow():
+            return
+        self.beat = 1                   # not the slow readings straight away; they follow with the next beats
+        self.tick()
+
+    # -- input
+    def keyPressEvent(self, e):
+        page, k = self.stack.currentWidget(), e.key()
+        step = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}.get(k)
+        here = self.focusWidget()
+        if page is self.recent and here is page and page.press(k):
+            return
+        if step and here in self.chips:
+            i = self.chips.index(here) + step[0]
+            if step[1] > 0:
+                page.buttons[0].setFocus()
+            elif 0 <= i < len(self.chips):
+                self.chips[i].setFocus()
+        elif step and here in (self.light, self.sound, self.cards):
+            row = [self.cards, self.sound, self.light]
+            if step[0] and here is not self.cards and here.open:
+                here.setValue(here.value() + 5 * step[0])
+            elif step[0]:
+                row[max(0, min(2, row.index(here) + step[0]))].setFocus()
+            elif step[1] < 0:
+                (page if page is self.recent else self.last if self.last in page.buttons else page.buttons[0]).setFocus()
+        elif step and step[1] > 0 and isinstance(page, Page) and here in page.buttons[(len(page.buttons) - 1) // page.cols * page.cols:]:
+            self.last = here
+            (self.light if page.buttons.index(here) % page.cols == page.cols - 1 else self.sound).setFocus()
+        elif step and step[1] < 0 and page in self.sheets and here in page.buttons[:page.cols]:
+            self.chips[-1].setFocus()
+        elif step and step[0] and page in self.sheets and here in page.buttons and (
+                page.buttons.index(here) % page.cols == (page.cols - 1 if step[0] > 0 else 0) or (step[0] > 0 and here is page.buttons[-1])):
+            self.flip(self.sheets.index(page) + step[0], page.buttons.index(here) // page.cols)
+        elif step:
+            page.go(*step)
+        elif k in (Qt.Key_Return, Qt.Key_Enter):
+            b = self.focusWidget()
+            if isinstance(b, (QToolButton, QPushButton)):
+                b.click()
+            elif b in (self.light, self.sound):
+                b.show_slider(not b.open)
+            elif page is self.details:
+                self.show_page(self.main)
+        elif here in (self.light, self.sound) and here.open and k in (Qt.Key_Backspace, Qt.Key_Escape):
+            here.show_slider(False)
+        elif page is self.typing and k == Qt.Key_Backspace and page.text:
+            page.rub()
+        elif page is self.typing and k in (Qt.Key_Backspace, Qt.Key_Escape):
+            self.show_page(self.nets)
+        elif page is self.typing and e.text().isprintable() and e.text():
+            page.add(e.text())
+        elif k in (Qt.Key_Backspace, Qt.Key_Escape):
+            self.show_page(self.clocking if page is self.tuning else self.main)
+
+
+class Remote(QObject):
+    Q_CLASSINFO("D-Bus Interface", "local.SwitchHome")
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+
+    @pyqtSlot()
+    def show(self):
+        self.win.come_back()
+
+    @pyqtSlot(int)
+    def volume(self, by):
+        """The volume buttons."""
+        v = self.win.sound.step(by)
+        if v is not None:
+            self.win.osd.pop(v)
+
+
+def main():
+    app = QApplication(sys.argv)
+    QIcon.setThemeSearchPaths(["/usr/share/icons", HOME + "/.local/share/icons",
+                               "/var/lib/flatpak/exports/share/icons"])
+    QIcon.setThemeName("breeze")
+    f = QFont("Hack")
+    app.setFont(f)
+    if "--shot" in sys.argv:            # test picture, no session needed
+        w = Home()
+        w.setFixedSize(1280, 720)
+        w.show()
+        app.processEvents()
+        w.grab().save(sys.argv[-1])
+        w.show_page(w.power)
+        app.processEvents()
+        w.grab().save(sys.argv[-1].replace(".png", "-power.png"))
+        time.sleep(0.5)
+        w.tick()
+        w.show_details("Battery")
+        app.processEvents()
+        w.grab().save(sys.argv[-1].replace(".png", "-details.png"))
+        w.nets.fill([("Home Wi-Fi", 82, True, True), ("Neighbour: 5G", 61, True, False), ("Cafe", 40, False, False)], "")
+        w.show_page(w.nets)
+        app.processEvents()
+        w.grab().save(sys.argv[-1].replace(".png", "-wifi.png"))
+        w.typing.ask("Home Wi-Fi")
+        w.typing.add("Ab&1")
+        w.show_page(w.typing)
+        app.processEvents()
+        w.grab().save(sys.argv[-1].replace(".png", "-typing.png"))
+        return 0
+    bus = QDBusConnection.sessionBus()
+    if not bus.registerService("local.SwitchHome"):
+        QDBusInterface("local.SwitchHome", "/Home", "local.SwitchHome").call("show")
+        return 0
+    w = Home()
+    remote = Remote(w)
+    bus.registerObject("/Home", remote, QDBusConnection.ExportAllSlots)
+    w.come_back()
+    return app.exec_()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

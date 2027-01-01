@@ -1,0 +1,19 @@
+#!/bin/bash
+# Streams from a computer running Sunshine with the Switch's own profile: 720p, 60 frames, decoded by the video chip.
+# Settings go into ~/.config/switch-moonlight, for example:
+#   HOST=my-pc.local          the computer's name or address (needed)
+#   APP="Desktop"             the entry in Sunshine to start
+#   KBIT=15000                how much data per second
+#   MORE=--quit-after         close the app on the computer when the stream ends; --no-quit-after leaves it open
+# Use: switch-moonlight [ENTRY]
+HOST= APP="Desktop" KBIT=15000 MORE=--quit-after
+[ -r "$HOME/.config/switch-moonlight" ] && . "$HOME/.config/switch-moonlight"
+[ -n "${1:-}" ] && APP=$1
+[ -n "$HOST" ] || exec moonlight-qt      # nothing set yet: Moonlight's own list of computers
+# the stream needs the computer's own certificate, which Moonlight keeps once the two are paired
+CONF="$HOME/.config/Moonlight Game Streaming Project/Moonlight.conf"
+if ! grep -qs '^[0-9]*\\srvcert=@ByteArray(-----BEGIN' "$CONF"; then
+  moonlight-qt pair "$HOST" || exec moonlight-qt       # the first time it shows a number to type on the computer
+fi
+exec moonlight-qt stream "$HOST" "$APP" --720 --fps 60 --bitrate "$KBIT" --video-codec HEVC --video-decoder hardware \
+  --display-mode fullscreen --vsync --no-hdr --no-audio-on-host --keep-awake --no-background-gamepad --performance-overlay $MORE

@@ -1,0 +1,8 @@
+[Unit]
+Description=Speed mode chosen on the home screen (an overclock never survives a restart)
+After=nvpmodel.service multi-user.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/switch-speed boot
+[Install]
+WantedBy=graphical.target

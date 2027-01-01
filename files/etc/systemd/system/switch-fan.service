@@ -1,0 +1,7 @@
+[Unit]
+Description=Switch the fan speed sensor on
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/systemd/system-sleep/switch-fan post
+[Install]
+WantedBy=multi-user.target

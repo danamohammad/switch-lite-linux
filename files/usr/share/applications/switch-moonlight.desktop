@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Play from PC
+Comment=Streams games from a computer
+Exec=/usr/local/bin/switch-moonlight
+Icon=video-display
+Categories=Game;

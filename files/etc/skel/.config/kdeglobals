@@ -1,0 +1,15 @@
+[General]
+font=Noto Sans,11,-1,5,50,0,0,0,0,0
+menuFont=Noto Sans,11,-1,5,50,0,0,0,0,0
+toolBarFont=Noto Sans,11,-1,5,50,0,0,0,0,0
+smallestReadableFont=Noto Sans,10,-1,5,50,0,0,0,0,0
+fixed=Hack,11,-1,5,50,0,0,0,0,0
+BrowserApplication=chromium-browser.desktop
+
+[KDE]
+SingleClick=true
+AnimationDurationFactor=0.5
+ScrollbarLeftClickNavigatesByPage=false
+
+[WM]
+activeFont=Noto Sans,12,-1,5,75,0,0,0,0,0

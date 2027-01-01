@@ -1,0 +1,18 @@
+#!/bin/bash
+# Keeps the loud mode running. Only the built-in speaker gets it: with headphones in, sound goes the normal way.
+HW=alsa_output.platform-sound.HiFi__hw_tegrasndt210ref__sink
+pipewire -c /etc/switch-light/loud.conf & P=$!
+# without deep bass the speaker takes its normal amplifier level (35, +6 dB) without crackling; otherwise it stays at 34
+amp() { [ "$(amixer -c tegrasndt210ref cget name='x Speaker Playback Volume' | grep -o ': values=.*')" = ": values=$1,$1" ] || amixer -q -c tegrasndt210ref cset name='x Speaker Playback Volume' $1,$1; }
+finish() { amp 34; pactl set-default-sink $HW; kill $P 2>/dev/null; }
+trap finish EXIT; trap 'exit 0' TERM INT
+for i in $(seq 50); do pactl list short sinks | grep -q switch_loud && break; sleep .1; done
+choose() {
+  [ "$(pactl get-default-sink)" = switch_loud ] || [ "$(pactl get-default-sink)" = $HW ] || { amp 34; return; }   # another device was picked
+  to=switch_loud; LC_ALL=C pactl list sinks | grep -q "Active Port: \[Out\] Headphones" && to=$HW
+  [ "$(pactl get-default-sink)" = $to ] || pactl set-default-sink $to
+  [ $to = $HW ] || amp 35
+}
+pactl set-sink-volume switch_loud 100%; pactl set-sink-mute switch_loud 0; choose
+while read -r line; do case "$line" in *"'change' on card"*|*"'change' on sink #"*) choose;; esac; kill -0 $P 2>/dev/null || exit 1; done < <(pactl subscribe)
+exit 1

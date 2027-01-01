@@ -1,0 +1,9 @@
+[Unit]
+Description=USB-C port: take charge from a computer, power keyboards and hubs
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/switch-usb-role
+TimeoutStartSec=60
+[Install]
+WantedBy=multi-user.target

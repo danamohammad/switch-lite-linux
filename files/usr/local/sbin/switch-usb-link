@@ -1,0 +1,25 @@
+#!/bin/bash
+# USB-C cable to a computer: shows up there as a network card, so file copying and remote access (if you set up SSH) work over the cable.
+# It only does something while a computer is on the other end; chargers and hubs are not affected.
+g=/sys/kernel/config/usb_gadget/switch
+case "$1" in
+start)
+  modprobe libcomposite 2>/dev/null; mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+  for _ in $(seq 30); do udc=$(ls /sys/class/udc 2>/dev/null | head -1); [ -n "$udc" ] && break; sleep 1; done
+  [ -n "$udc" ] || { echo "no USB device port found"; exit 1; }
+  x=$(cat /proc/device-tree/serial-number /etc/machine-id 2>/dev/null | tr -d '\0' | sha256sum); m="02:${x:0:2}:${x:2:2}:${x:4:2}:${x:6:2}"
+  mkdir -p $g && cd $g || exit 1
+  echo 0x1d6b > idVendor; echo 0x0104 > idProduct; echo 0x0100 > bcdDevice; echo 0x0200 > bcdUSB
+  mkdir -p strings/0x409 configs/c.1/strings/0x409 functions/ncm.usb0
+  echo "${x:0:12}" > strings/0x409/serialnumber; echo "Switch Linux" > strings/0x409/manufacturer; echo "Switch Linux cable link" > strings/0x409/product
+  echo "Network" > configs/c.1/strings/0x409/configuration; echo 250 > configs/c.1/MaxPower
+  echo "$m:10" > functions/ncm.usb0/host_addr; echo "$m:11" > functions/ncm.usb0/dev_addr
+  [ -e configs/c.1/ncm.usb0 ] || ln -s functions/ncm.usb0 configs/c.1/
+  echo "$udc" > UDC || exit 1
+  i=$(cat functions/ncm.usb0/ifname)
+  ip link set "$i" up; ip addr replace 192.168.55.1/24 dev "$i"; ip -6 addr replace fe80::1/64 dev "$i"
+  echo "ready on $udc as $i";;
+stop)
+  cd $g 2>/dev/null || exit 0
+  echo "" > UDC; rm -f configs/c.1/ncm.usb0; rmdir configs/c.1/strings/0x409 configs/c.1 functions/ncm.usb0 strings/0x409 2>/dev/null; cd /; rmdir $g;;
+esac

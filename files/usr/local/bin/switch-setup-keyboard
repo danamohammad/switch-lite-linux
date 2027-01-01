@@ -1,0 +1,27 @@
+#!/bin/sh
+# On-screen keyboard for the first-setup screen: always visible, with an icon to bring it back.
+d=$(mktemp -d /tmp/setup-keyboard.XXXXXX) || exec onboard
+mkdir -p "$d/glib-2.0/settings"
+cat > "$d/glib-2.0/settings/keyfile" <<'K'
+[org/onboard]
+start-minimized=false
+theme='/usr/share/onboard/themes/Nightshade.theme'
+
+[org/onboard/auto-show]
+enabled=false
+
+[org/onboard/icon-palette]
+in-use=true
+
+[org/onboard/window]
+docking-enabled=false
+force-to-top=true
+
+[org/onboard/window/landscape]
+x=0
+y=430
+width=1280
+height=290
+K
+export GSETTINGS_BACKEND=keyfile XDG_CONFIG_HOME="$d"
+exec onboard

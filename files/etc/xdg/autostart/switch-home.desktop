@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Home
+Comment=Big-tile home screen
+Exec=/usr/local/bin/switch-home
+Icon=go-home
+Categories=Utility;

@@ -1,0 +1,9 @@
+[Unit]
+Description=Loud mode for the built-in speaker
+After=pipewire-pulse.service wireplumber.service
+[Service]
+ExecStart=/usr/local/bin/switch-loud
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=default.target

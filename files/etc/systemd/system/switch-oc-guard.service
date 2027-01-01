@@ -1,0 +1,4 @@
+[Unit]
+Description=Turns the overclock off when the chip or battery gets too hot or the battery runs low
+[Service]
+ExecStart=/usr/local/sbin/switch-speed guard

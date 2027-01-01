@@ -1,0 +1,11 @@
+[Unit]
+Description=Open the SD card and the games space on it
+After=local-fs.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/switch-sd start
+ExecStop=/usr/local/sbin/switch-sd stop
+TimeoutStopSec=60
+[Install]
+WantedBy=multi-user.target

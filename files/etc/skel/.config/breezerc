@@ -1,0 +1,5 @@
+[Windeco]
+ButtonSize=ButtonVeryLarge
+
+[Common]
+OutlineCloseButton=true
